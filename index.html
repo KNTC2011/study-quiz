@@ -41,6 +41,10 @@
     .answer { font-size: 1.5rem; font-weight: bold; }
     .badge { display: inline-block; font-size: 0.75rem; border: 1px solid #888; border-radius: 0.3rem; padding: 0 0.4rem; }
     .search { text-decoration: none; }
+    .danger { border-color: #c62828; color: #c62828; }
+    .message { background: #fff; border: 2px solid #c98a1b; border-radius: 0.75rem; padding: 0.75rem; }
+    input[type=file] { display: none; }
+    ul { padding-left: 1.2rem; }
   </style>
 </head>
 <body>
@@ -50,9 +54,9 @@
   <script>
   'use strict';
 
-  // ===== ダミー問題（自分の問題ファイルはここに書かない） =====
+  // ===== お試し用のダミー問題（自分の問題ファイルはここに書かない） =====
   // reading: 1文字ずつ答える読み。focus: 先に隠したい位置（0始まり）
-  const QUESTIONS = [
+  const DUMMY_QUESTIONS = [
     { q: '日本で一番高い山は？', answer: '富士山', reading: 'ふじさん',
       note: 'ダミー001', explain: '富士山は静岡県と山梨県にまたがる火山で、標高は3776メートル。' },
     { q: 'オーストラリアの首都は？', answer: 'キャンベラ', reading: 'キャンベラ',
@@ -79,7 +83,12 @@
       note: 'ダミー012', explain: '太平洋は、地球の海のうち最も面積が広い大洋。' },
   ];
 
+  DUMMY_QUESTIONS.forEach(item => { item.id = 'dummy:' + item.note; });
+
   const SESSION_SIZE = 10;
+  const NEW_PER_SESSION = 5;
+  const QUESTION_FILE_TYPE = 'study-quiz-questions';
+  const BACKUP_FILE_TYPE = 'study-quiz-backup';
   const MAX_LEVEL = 5;
   const NO_LENGTH_LEVEL = 5; // 全部を隠し、文字数も見せない
   const TAP_GUARD_MS = 300; // 選択肢が出た直後の連打は無視する
@@ -93,7 +102,14 @@
     '0123456789',
   ];
 
-  function poolOf(ch) { return POOLS.find(p => p.includes(ch)) || null; }
+  // 選択肢の候補には出さないが、答えには使える仮名
+  const RARE_KANA = ['ゎゐゑゔ', 'ヮヰヱヵヶ'];
+
+  function poolOf(ch) {
+    const rare = RARE_KANA.findIndex(r => r.includes(ch));
+    if (rare >= 0) return POOLS[rare];
+    return POOLS.find(p => p.includes(ch)) || null;
+  }
 
   function shuffle(list) {
     const a = list.slice();
@@ -123,17 +139,223 @@
     return ordered.slice(0, hideCount(hideable.length, level)).sort((a, b) => a - b);
   }
 
-  function makeChoices(correct) {
-    const others = shuffle(Array.from(poolOf(correct)).filter(c => c !== correct)).slice(0, 3);
+  // ひらがなの読みの中の「ー」は、ひらがなの選択肢と並べる
+  function makeChoices(chars, position) {
+    const correct = chars[position];
+    let pool = poolOf(correct);
+    if (correct === 'ー') {
+      let i = position - 1;
+      while (i >= 0 && chars[i] === 'ー') i--;
+      if (i >= 0 && POOLS[0].includes(chars[i])) pool = POOLS[0];
+    }
+    const others = shuffle(Array.from(pool).filter(c => c !== correct)).slice(0, 3);
     return shuffle([correct].concat(others));
   }
 
-  // ===== 状態（今の版は保存しない。ページを開き直すと最初に戻る） =====
-  const levels = QUESTIONS.map(() => 1);
-  let nextIndex = 0;
-  let testLevel = 0; // 0 = 記録どおり
+  // ===== 10問の選び方: 新しい問題5問 + 解いた問題5問 =====
+  // 新しい問題は登録順。解いた問題はレベルが低い順、同じなら長く出ていない順
+  function chooseSession(questions, progress) {
+    const fresh = questions.filter(q => !progress[q.id]);
+    const seen = questions.filter(q => progress[q.id]).sort((a, b) =>
+      (progress[a.id].level - progress[b.id].level) || (progress[a.id].lastAt - progress[b.id].lastAt));
+    const size = Math.min(SESSION_SIZE, questions.length);
+    let newCount = Math.min(NEW_PER_SESSION, fresh.length);
+    const seenCount = Math.min(size - newCount, seen.length);
+    newCount = Math.min(size - seenCount, fresh.length);
+    const a = seen.slice(0, seenCount);
+    const b = fresh.slice(0, newCount);
+    const mixed = [];
+    for (let i = 0; i < Math.max(a.length, b.length); i++) {
+      if (i < b.length) mixed.push(b[i]);
+      if (i < a.length) mixed.push(a[i]);
+    }
+    return mixed;
+  }
+
+  // ===== 読み込むファイルの確認 =====
+  function textOf(value) { return typeof value === 'string' ? value.trim() : ''; }
+
+  // 使える問題と、使えない理由に分ける
+  function checkQuestions(list) {
+    const valid = [];
+    const errors = [];
+    const ids = new Set();
+    list.forEach((raw, i) => {
+      const item = {
+        id: textOf(raw && raw.id), q: textOf(raw && raw.q), answer: textOf(raw && raw.answer),
+        reading: textOf(raw && raw.reading).normalize('NFKC'),
+        note: textOf(raw && raw.note), explain: textOf(raw && raw.explain),
+      };
+      const chars = Array.from(item.reading);
+      let reason = '';
+      if (!item.id || !item.q || !item.answer || !item.reading) reason = 'ID・問題文・答え・読みのどれかが空です';
+      else if (ids.has(item.id)) reason = '同じIDの問題が2つあります';
+      else if (/[()（）]/.test(item.reading)) reason = '読みに（）が入っています';
+      else if (!chars.some(c => poolOf(c))) reason = '読みに穴埋めできる文字がありません';
+      if (reason) {
+        errors.push((i + 1) + '件目: ' + reason);
+        return;
+      }
+      if (Array.isArray(raw.focus)) {
+        item.focus = raw.focus.filter(n => Number.isInteger(n) && n >= 0 && n < chars.length);
+      }
+      ids.add(item.id);
+      valid.push(item);
+    });
+    return { valid, errors };
+  }
+
+  function parseFile(text, type) {
+    let data;
+    try { data = JSON.parse(text.replace(/^\uFEFF/, '')); }
+    catch (e) { throw new Error('ファイルを読めません。選んだファイルを確認してください。'); }
+    if (!data || data.type !== type) {
+      if (data && data.type === BACKUP_FILE_TYPE) throw new Error('これはバックアップです。「バックアップから復元」で選んでください。');
+      if (data && data.type === QUESTION_FILE_TYPE) throw new Error('これは問題ファイルです。「問題ファイルを読み込む」で選んでください。');
+      throw new Error('このアプリ用のファイルではありません。');
+    }
+    if (data.version !== 1 || !Array.isArray(data.questions)) throw new Error('ファイルの形式が合いません。');
+    return data;
+  }
+
+  // 同じIDは中身を更新し、新しいIDは後ろに足す。記録は変えない
+  function mergeQuestions(current, incoming) {
+    const list = current.slice();
+    const at = new Map(list.map((q, i) => [q.id, i]));
+    let added = 0, updated = 0, same = 0;
+    incoming.forEach(q => {
+      if (!at.has(q.id)) {
+        at.set(q.id, list.length);
+        list.push(q);
+        added++;
+      } else if (JSON.stringify(list[at.get(q.id)]) !== JSON.stringify(q)) {
+        list[at.get(q.id)] = q;
+        updated++;
+      } else same++;
+    });
+    return { list, added, updated, same };
+  }
+
+  function cleanProgress(raw) {
+    const result = {};
+    Object.keys(raw || {}).forEach(id => {
+      const p = raw[id];
+      if (p && Number.isInteger(p.level) && p.level >= 1 && p.level <= MAX_LEVEL) {
+        result[id] = {
+          level: p.level, tries: Number(p.tries) || 0,
+          correct: Number(p.correct) || 0, lastAt: Number(p.lastAt) || 0,
+        };
+      }
+    });
+    return result;
+  }
+
+  // ===== スマホ内への保存（IndexedDB） =====
+  let db = null;
+
+  function openDb() {
+    return new Promise((resolve, reject) => {
+      const request = indexedDB.open('study-quiz', 1);
+      request.onupgradeneeded = () => request.result.createObjectStore('data');
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+  }
+
+  function readAll() {
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('data', 'readonly');
+      const store = tx.objectStore('data');
+      const q = store.get('questions');
+      const p = store.get('progress');
+      const m = store.get('meta');
+      const r = store.get('revision');
+      tx.oncomplete = () => resolve({
+        questions: q.result, progress: p.result, meta: m.result, revision: r.result || 0,
+      });
+      tx.onerror = tx.onabort = () => reject(tx.error);
+    });
+  }
+
+  // 問題と記録は、更新番号が合うときだけまとめて書く。
+  // 別の画面が先に書いていたら何も書かない（古い内容での上書きを防ぐ）
+  let revision = 0;
+  let queue = Promise.resolve();
+
+  function write(values) {
+    const run = () => new Promise((resolve, reject) => {
+      if (!db) { reject(new Error('保存できない状態です')); return; }
+      const tx = db.transaction('data', 'readwrite');
+      const store = tx.objectStore('data');
+      let conflict = false;
+      let next = 0;
+      const request = store.get('revision');
+      request.onsuccess = () => {
+        if ((request.result || 0) !== revision) {
+          conflict = true;
+          tx.abort();
+          return;
+        }
+        next = revision + 1;
+        Object.keys(values).forEach(key => store.put(values[key], key));
+        store.put(next, 'revision');
+      };
+      tx.oncomplete = () => { revision = next; resolve(); };
+      tx.onabort = () => {
+        const error = new Error('保存できませんでした');
+        error.conflict = conflict;
+        reject(error);
+      };
+    });
+    const result = queue.then(run);
+    queue = result.catch(() => {});
+    return result;
+  }
+
+  // バックアップの日時だけを書く（更新番号は変えない）
+  function writeMeta(value) {
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('data', 'readwrite');
+      tx.objectStore('data').put(value, 'meta');
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error);
+    });
+  }
+
+  // 保存されている内容を読み直して、画面の持っている内容を合わせる
+  async function loadSaved() {
+    await queue;
+    const saved = await readAll();
+    imported = saved.questions || [];
+    progress = cleanProgress(saved.progress);
+    meta = saved.meta || {};
+    revision = saved.revision;
+  }
+
+  // 別の画面で変更されていたときの画面
+  function showConflict() {
+    session = null;
+    current = null;
+    render(
+      el('h1', '', '読み直しが必要です'),
+      el('p', 'message ng', '別の画面でデータが変わったため、今の操作は保存していません。'),
+      el('p', '', 'このアプリの画面は1つだけ開いて使ってください。'),
+      button('最新のデータを読み直す', 'wide primary', init)
+    );
+  }
+
+  // ===== 状態 =====
+  let imported = [];   // 読み込んだ問題（登録順）
+  let progress = {};   // 問題ごとの記録
+  let meta = {};
+  let saveFailed = false;
+  let testLevel = 0;   // 0 = 問題ごと
+  let testIndex = 0;   // テスト用レベルのときは、前から順に出す
   let session = null;
   let current = null;
+
+  // 読み込んだ問題がないときは、お試し用のダミー問題を使う
+  function activeQuestions() { return imported.length ? imported : DUMMY_QUESTIONS; }
 
   const app = document.getElementById('app');
 
@@ -161,7 +383,7 @@
     current = null;
     const label = el('label', 'note', 'テスト用: 出題レベル ');
     const select = el('select');
-    ['記録どおり', 'レベル1', 'レベル2', 'レベル3', 'レベル4', 'レベル5（文字数も非表示）'].forEach((name, i) => {
+    ['問題ごと', 'レベル1', 'レベル2', 'レベル3', 'レベル4', 'レベル5（文字数も非表示）'].forEach((name, i) => {
       const option = el('option', '', name);
       option.value = String(i);
       select.appendChild(option);
@@ -170,26 +392,212 @@
     select.addEventListener('change', () => { testLevel = Number(select.value); });
     label.appendChild(select);
 
-    render(
+    const count = Math.min(SESSION_SIZE, activeQuestions().length);
+    const nodes = [
       el('h1', '', '勉強クイズ'),
-      el('p', '', '答えの読みを、1文字ずつ選んで穴埋めします。これはダミー問題の試作版です。'),
-      button('はじめる（' + SESSION_SIZE + '問）', 'wide primary', startSession),
-      el('p', 'note', 'この版はまだ記録を保存しません。ページを開き直すと、レベルは1に戻ります。'),
+      el('p', '', '答えの読みを、1文字ずつ選んで穴埋めします。'),
+    ];
+    if (!imported.length) nodes.push(el('p', 'note', '今はお試し用のダミー問題が出ます。'));
+    if (saveFailed) nodes.push(el('p', 'message ng', '記録を保存できない状態です。ページを開き直してください。'));
+    nodes.push(
+      button('はじめる（' + count + '問）', 'wide primary', startSession),
+      button('データの管理', 'wide', () => showData()),
+      el('p', 'note', '記録はこのスマホの中に保存します。テスト用にレベルを指定している間は、記録しません。'),
       label
     );
+    render(...nodes);
+  }
+
+  function fileButton(text, onText) {
+    const wrap = el('div');
+    const input = el('input');
+    input.type = 'file';
+    input.addEventListener('change', async () => {
+      const file = input.files[0];
+      input.value = '';
+      if (!file) return;
+      try { onText(await file.text()); }
+      catch (e) { showData(e.message, true); }
+    });
+    wrap.append(button(text, 'wide', () => input.click()), input);
+    return wrap;
+  }
+
+  function dateText(time) {
+    const d = new Date(time);
+    return d.getFullYear() + '/' + (d.getMonth() + 1) + '/' + d.getDate() + ' ' +
+      d.getHours() + ':' + String(d.getMinutes()).padStart(2, '0');
+  }
+
+  function showData(message, isError) {
+    const nodes = [el('h1', '', 'データの管理')];
+    if (message) nodes.push(el('p', 'message ' + (isError ? 'ng' : 'ok'), message));
+    if (!db) {
+      nodes.push(
+        el('p', 'message ng', '保存データを読めません。サイトのデータは消さずに、ページを開き直してください。'),
+        button('最初の画面へ', 'wide primary', showHome)
+      );
+      render(...nodes);
+      return;
+    }
+    nodes.push(
+      el('p', '', '読み込んだ問題: ' + imported.length + '問'),
+      fileButton('問題ファイルを読み込む', previewImport),
+      button('バックアップを保存', 'wide', saveBackup),
+      el('p', 'note', meta.lastBackupAt ? '前回バックアップを作った日時: ' + dateText(meta.lastBackupAt) : 'バックアップはまだ作っていません。'),
+      fileButton('バックアップから復元', previewRestore),
+      el('p', 'note', 'Chromeでサイトのデータを消すと、問題と記録も消えます。ときどきバックアップしてください。'),
+      el('p', 'note', '問題ファイルとバックアップは、GitHubに置かないでください。'),
+      button('問題と記録をすべて消す', 'wide danger', confirmDelete),
+      button('最初の画面へ', 'wide primary', showHome)
+    );
+    render(...nodes);
+  }
+
+  // 確認画面。実行ボタンは二重に押せないようにする
+  function confirmScreen(title, bodyNodes, okText, okClass, action) {
+    const nodes = [el('h1', '', title)].concat(bodyNodes);
+    if (okText) {
+      const ok = button(okText, 'wide ' + okClass, async () => {
+        ok.disabled = true;
+        try { showData(await action()); }
+        catch (e) {
+          if (e.conflict) showConflict();
+          else showData('保存に失敗しました。データは変わっていません。', true);
+        }
+      });
+      nodes.push(ok);
+    }
+    nodes.push(button('キャンセル', 'wide', () => showData()));
+    render(...nodes);
+  }
+
+  function errorList(errors) {
+    const list = el('ul', 'ng');
+    errors.slice(0, 10).forEach(text => list.appendChild(el('li', '', text)));
+    if (errors.length > 10) list.appendChild(el('li', '', 'ほか' + (errors.length - 10) + '件'));
+    return list;
+  }
+
+  function previewImport(text) {
+    const data = parseFile(text, QUESTION_FILE_TYPE);
+    const checked = checkQuestions(data.questions);
+    const merged = mergeQuestions(imported, checked.valid);
+    const body = [el('p', '', '新しい問題: ' + merged.added + '問／内容の更新: ' + merged.updated +
+      '問／変更なし: ' + merged.same + '問')];
+    if (checked.errors.length) {
+      body.push(el('p', 'ng', '次の' + checked.errors.length + '件は読み込みません。'), errorList(checked.errors));
+    }
+    if (checked.valid.length) {
+      const first = checked.valid[0];
+      const card = el('div', 'card');
+      card.append(el('div', 'note', '1問目の例'), el('div', '', first.q),
+        el('div', 'answer', first.answer), el('div', '', '読み: ' + first.reading));
+      body.push(card, el('p', 'note', 'これまでの記録は残ります。ファイルにない問題も消えません。'));
+    }
+    const canImport = merged.added + merged.updated > 0;
+    if (!canImport) body.push(el('p', '', '読み込む変更はありません。'));
+    confirmScreen('読み込みの確認', body, canImport ? '読み込む' : '', 'primary', async () => {
+      // お試し用のダミー問題の記録は、ここで消す
+      const kept = {};
+      Object.keys(progress).filter(id => !id.startsWith('dummy:')).forEach(id => { kept[id] = progress[id]; });
+      await write({ questions: merged.list, progress: kept });
+      imported = merged.list;
+      progress = kept;
+      testIndex = 0;
+      return '読み込みました。';
+    });
+  }
+
+  async function saveBackup() {
+    try {
+      if (!db) throw new Error();
+      await loadSaved();
+    } catch (e) {
+      showData('保存データを読めないため、バックアップは作れません。サイトのデータは消さないでください。', true);
+      return;
+    }
+    if (!imported.length) {
+      showData('読み込んだ問題がないため、バックアップは作りませんでした。', true);
+      return;
+    }
+    const now = Date.now();
+    const data = { type: BACKUP_FILE_TYPE, version: 1, savedAt: now, questions: imported, progress };
+    const url = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: 'application/json' }));
+    const d = new Date(now);
+    const two = n => String(n).padStart(2, '0');
+    const link = el('a');
+    link.href = url;
+    link.download = 'study-quiz-backup-' + d.getFullYear() + two(d.getMonth() + 1) + two(d.getDate()) +
+      '-' + two(d.getHours()) + two(d.getMinutes()) + '.json';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    meta = Object.assign({}, meta, { lastBackupAt: now });
+    try { await writeMeta(meta); } catch (e) { /* 日時が残らないだけ */ }
+    showData('バックアップを作りました。ダウンロードのフォルダに保存されたか確認してください。');
+  }
+
+  function previewRestore(text) {
+    const data = parseFile(text, BACKUP_FILE_TYPE);
+    const checked = checkQuestions(data.questions);
+    if (checked.errors.length) throw new Error('バックアップの中に読めない問題があるため、復元しません。');
+    if (!data.progress || typeof data.progress !== 'object' || Array.isArray(data.progress)) {
+      throw new Error('バックアップに記録が入っていないため、復元しません。');
+    }
+    const restored = cleanProgress(data.progress);
+    if (Object.keys(restored).length !== Object.keys(data.progress).length) {
+      throw new Error('バックアップの中に読めない記録があるため、復元しません。');
+    }
+    if (!checked.valid.length) {
+      throw new Error('問題が入っていないバックアップのため、復元しません。');
+    }
+    confirmScreen('復元の確認', [
+      el('p', '', 'バックアップの日時: ' + (data.savedAt ? dateText(data.savedAt) : '不明')),
+      el('p', '', 'バックアップ: 問題' + checked.valid.length + '問、記録' + Object.keys(restored).length + '件'),
+      el('p', '', '今のデータ: 問題' + imported.length + '問、記録' + Object.keys(progress).length + '件'),
+      el('p', 'message ng', '今の問題と記録は、バックアップの内容に置き換わります。'),
+    ], '置き換えて復元する', 'danger', async () => {
+      await write({ questions: checked.valid, progress: restored });
+      imported = checked.valid;
+      progress = restored;
+      testIndex = 0;
+      return '復元しました。';
+    });
+  }
+
+  function confirmDelete() {
+    confirmScreen('すべて消す確認', [
+      el('p', '', '問題' + imported.length + '問と、記録' + Object.keys(progress).length + '件を消します。'),
+      el('p', 'message ng', '消すと元に戻せません。必要なら、先にバックアップを保存してください。'),
+    ], 'すべて消す', 'danger', async () => {
+      await write({ questions: [], progress: {} });
+      imported = [];
+      progress = {};
+      testIndex = 0;
+      return '消しました。';
+    });
   }
 
   function startSession() {
-    session = { done: 0, correct: 0 };
+    const questions = activeQuestions();
+    let queue;
+    if (testLevel) {
+      const size = Math.min(SESSION_SIZE, questions.length);
+      queue = Array.from({ length: size }, (_, i) => questions[(testIndex + i) % questions.length]);
+    } else {
+      queue = chooseSession(questions, progress);
+    }
+    session = { done: 0, correct: 0, queue };
     showQuestion();
   }
 
   function showQuestion() {
-    const index = nextIndex;
-    const item = QUESTIONS[index];
-    const level = testLevel || levels[index];
+    const item = session.queue[session.done];
+    const level = testLevel || (progress[item.id] ? progress[item.id].level : 1);
     current = {
-      index, item, level,
+      item, level,
       chars: Array.from(item.reading),
       blanks: pickBlanks(item, level),
       step: 0,
@@ -233,8 +641,7 @@
   function drawQuestion() {
     const choices = el('div', 'choices');
     const shownAt = Date.now();
-    const correct = current.chars[current.blanks[current.step]];
-    makeChoices(correct).forEach(c => {
+    makeChoices(current.chars, current.blanks[current.step]).forEach(c => {
       choices.appendChild(button(c, '', () => {
         if (Date.now() - shownAt >= TAP_GUARD_MS) choose(c);
       }));
@@ -257,13 +664,25 @@
   function finishQuestion(isCorrect, picked, wrongAt) {
     current.answered = true;
     session.done++;
-    const before = levels[current.index];
-    if (isCorrect) {
-      session.correct++;
-      // テスト用にレベルを固定したときは、記録を変えない
-      if (!testLevel) levels[current.index] = Math.min(MAX_LEVEL, before + 1);
+    if (isCorrect) session.correct++;
+    if (testLevel) {
+      testIndex = (testIndex + 1) % activeQuestions().length;
+    } else {
+      // 1問答えるごとに保存する
+      const id = current.item.id;
+      const old = progress[id] || { level: 1, tries: 0, correct: 0 };
+      progress[id] = {
+        level: isCorrect ? Math.min(MAX_LEVEL, old.level + 1) : old.level,
+        tries: old.tries + 1,
+        correct: old.correct + (isCorrect ? 1 : 0),
+        lastAt: Date.now(),
+      };
+      write({ progress }).then(() => { saveFailed = false; }, error => {
+        if (error.conflict) { showConflict(); return; }
+        saveFailed = true;
+        app.prepend(el('p', 'message ng', '記録を保存できませんでした。'));
+      });
     }
-    nextIndex = (current.index + 1) % QUESTIONS.length;
 
     const nodes = [header(), el('p', 'question', current.item.q)];
     nodes.push(el('p', 'result ' + (isCorrect ? 'ok' : 'ng'), isCorrect ? '正解！' : '不正解'));
@@ -291,7 +710,7 @@
       nodes.push(explain);
     }
 
-    const isLast = session.done >= SESSION_SIZE;
+    const isLast = session.done >= session.queue.length;
     const next = button(isLast ? '結果を見る' : '次へ', 'wide primary', isLast ? showSummary : showQuestion);
     // 直前の選択の連打で、解答画面を飛ばさないようにする
     next.disabled = true;
@@ -314,7 +733,29 @@
     );
   }
 
-  showHome();
+  async function init() {
+    render(el('p', '', '読み込み中…'));
+    try {
+      if (!db) db = await openDb();
+      await loadSaved();
+      saveFailed = false;
+      // ブラウザに、データを勝手に消さないように頼む
+      if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+    } catch (e) {
+      db = null;
+      saveFailed = true;
+    }
+    showHome();
+  }
+
+  // 別の画面から戻ったときは、問題を解いている途中でなければ読み直す
+  document.addEventListener('visibilitychange', async () => {
+    if (document.visibilityState !== 'visible' || !db || session) return;
+    const saved = await readAll().catch(() => null);
+    if (saved && saved.revision !== revision && !session) init();
+  });
+
+  init();
   </script>
 </body>
 </html>
