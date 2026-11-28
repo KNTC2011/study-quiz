@@ -22,6 +22,7 @@
     .top button { padding: 0.3rem 0.8rem; font-size: 0.9rem; }
     .question { font-size: 1.15rem; background: #fff; border-radius: 0.75rem; padding: 1rem; }
     .slots { display: flex; flex-wrap: wrap; justify-content: center; gap: 0.3rem; margin: 1.2rem 0; }
+    .slots.tall { min-height: 5.6rem; align-content: flex-start; }
     .slot {
       width: 2.2rem; height: 2.6rem; display: flex; align-items: center; justify-content: center;
       font-size: 1.3rem; border-bottom: 3px solid #bbb;
@@ -79,7 +80,8 @@
   ];
 
   const SESSION_SIZE = 10;
-  const MAX_LEVEL = 4;
+  const MAX_LEVEL = 5;
+  const NO_LENGTH_LEVEL = 5; // 全部を隠し、文字数も見せない
   const TAP_GUARD_MS = 300; // 選択肢が出た直後の連打は無視する
 
   // 選択肢に使う文字。空欄と同じ種類から選ぶ
@@ -104,7 +106,7 @@
 
   // 隠す文字数。n は隠せる文字の数
   function hideCount(n, level) {
-    if (level >= MAX_LEVEL) return n;
+    if (level >= 4) return n;
     const two = Math.max(1, Math.round(n / 3));
     if (level === 1) return 1;
     if (level === 2) return two;
@@ -159,7 +161,7 @@
     current = null;
     const label = el('label', 'note', 'テスト用: 出題レベル ');
     const select = el('select');
-    ['記録どおり', 'レベル1', 'レベル2', 'レベル3', 'レベル4'].forEach((name, i) => {
+    ['記録どおり', 'レベル1', 'レベル2', 'レベル3', 'レベル4', 'レベル5（文字数も非表示）'].forEach((name, i) => {
       const option = el('option', '', name);
       option.value = String(i);
       select.appendChild(option);
@@ -197,8 +199,13 @@
   }
 
   function slotsView(wrongAt) {
-    const box = el('div', 'slots');
-    current.chars.forEach((c, i) => {
+    const hideLength = current.level === NO_LENGTH_LEVEL && !current.answered;
+    // レベル5は解答するまで、今の空欄より後ろ（記号も含む）を表示しない
+    const shown = hideLength
+      ? current.chars.slice(0, current.blanks[current.step] + 1)
+      : current.chars;
+    const box = el('div', current.level === NO_LENGTH_LEVEL ? 'slots tall' : 'slots');
+    shown.forEach((c, i) => {
       const order = current.blanks.indexOf(i);
       let cls = 'slot';
       let text = c;
