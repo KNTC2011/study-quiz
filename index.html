@@ -5,23 +5,309 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>勉強クイズ</title>
   <style>
-    body {
-      margin: 0;
-      min-height: 100vh;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      font-family: sans-serif;
-      background: #fff8e7;
-      color: #333;
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: sans-serif; background: #fff8e7; color: #333; line-height: 1.6; }
+    main { max-width: 32rem; margin: 0 auto; padding: 1rem; }
+    h1 { font-size: 1.8rem; text-align: center; }
+    button, .search {
+      font: inherit; border: 2px solid #c98a1b; border-radius: 0.75rem;
+      background: #fff; color: #333; cursor: pointer; touch-action: manipulation;
     }
-    h1 { font-size: 2.5rem; margin: 0 0 1rem; }
-    p { margin: 0; }
+    button:disabled { opacity: 0.5; }
+    .wide { display: block; width: 100%; padding: 0.9rem; margin-top: 1rem; text-align: center; font-size: 1.1rem; }
+    .primary { background: #f2a922; font-weight: bold; }
+    select { font: inherit; padding: 0.3rem; }
+    .note { font-size: 0.85rem; color: #666; }
+    .top { display: flex; justify-content: space-between; align-items: center; font-size: 0.9rem; }
+    .top button { padding: 0.3rem 0.8rem; font-size: 0.9rem; }
+    .question { font-size: 1.15rem; background: #fff; border-radius: 0.75rem; padding: 1rem; }
+    .slots { display: flex; flex-wrap: wrap; justify-content: center; gap: 0.3rem; margin: 1.2rem 0; }
+    .slot {
+      width: 2.2rem; height: 2.6rem; display: flex; align-items: center; justify-content: center;
+      font-size: 1.3rem; border-bottom: 3px solid #bbb;
+    }
+    .slot.blank { background: #fff; border: 2px solid #bbb; border-radius: 0.4rem; }
+    .slot.current { border-color: #e07b00; background: #ffe9b8; }
+    .slot.filled { background: #dff3df; border: 2px solid #3a8f3a; border-radius: 0.4rem; }
+    .slot.wrong { background: #fde0e0; border: 2px solid #c62828; border-radius: 0.4rem; }
+    .choices { display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem; }
+    .choices button { font-size: 1.8rem; padding: 1rem 0; }
+    .result { text-align: center; font-size: 1.4rem; font-weight: bold; margin: 0.5rem 0; }
+    .detail { text-align: center; font-weight: bold; margin: 0; }
+    .ok { color: #2e7d32; }
+    .ng { color: #c62828; }
+    .card { background: #fff; border-radius: 0.75rem; padding: 1rem; margin-top: 0.75rem; }
+    .answer { font-size: 1.5rem; font-weight: bold; }
+    .badge { display: inline-block; font-size: 0.75rem; border: 1px solid #888; border-radius: 0.3rem; padding: 0 0.4rem; }
+    .search { text-decoration: none; }
   </style>
 </head>
 <body>
-  <h1>こんにちは</h1>
-  <p>勉強クイズアプリの準備中です。</p>
+  <main id="app"></main>
+  <noscript>このアプリはJavaScriptを使います。</noscript>
+
+  <script>
+  'use strict';
+
+  // ===== ダミー問題（自分の問題ファイルはここに書かない） =====
+  // reading: 1文字ずつ答える読み。focus: 先に隠したい位置（0始まり）
+  const QUESTIONS = [
+    { q: '日本で一番高い山は？', answer: '富士山', reading: 'ふじさん',
+      note: 'ダミー001', explain: '富士山は静岡県と山梨県にまたがる火山で、標高は3776メートル。' },
+    { q: 'オーストラリアの首都は？', answer: 'キャンベラ', reading: 'キャンベラ',
+      note: 'ダミー002', explain: 'キャンベラは、オーストラリアの首都として計画的に建設された都市。' },
+    { q: '赤道を0度として、南北の位置を表すものは？', answer: '緯度', reading: 'いど',
+      note: 'ダミー003', explain: '緯度は赤道が0度で、北極と南極がそれぞれ90度。' },
+    { q: '植物が光のエネルギーを使って養分を作るはたらきは？', answer: '光合成', reading: 'こうごうせい',
+      note: 'ダミー004', explain: '光合成は主に葉緑体で行われ、二酸化炭素と水から有機物を作り、酸素を放出する。' },
+    { q: '「名前はまだ無い」と語る主人公が登場する、夏目漱石の小説は？', answer: '『吾輩は猫である』', reading: '『わがはいはねこである』',
+      note: 'ダミー005', explain: '『吾輩は猫である』は、1905年に雑誌「ホトトギス」で連載が始まった夏目漱石の小説。' },
+    { q: '1945年に発足した、世界の平和と安全の維持を目的とする組織は？', answer: '国際連合（国連）', reading: 'こくさいれんごう',
+      note: 'ダミー006', explain: '国際連合は1945年に発足した国際機関で、本部はニューヨークにある。' },
+    { q: '水の化学式は？', answer: 'H2O', reading: 'H2O',
+      note: 'ダミー007', explain: '水の分子は、水素原子2個と酸素原子1個が結びついてできている。' },
+    { q: '万有引力の法則を発表した、イギリスの科学者は？', answer: 'アイザック・ニュートン', reading: 'アイザック・ニュートン',
+      note: 'ダミー008', explain: 'ニュートンは著書『プリンキピア』で、運動の法則と万有引力の法則を示した。' },
+    { q: 'アルファ線、ベータ線と並ぶ代表的な放射線で、正体が電磁波であるものは？', answer: 'γ線', reading: 'ガンマせん',
+      focus: [0, 1, 2], note: 'ダミー009', explain: 'γ線は波長がとても短い電磁波で、アルファ線やベータ線より物を通り抜ける力が強い。' },
+    { q: '平年の1年は何日？', answer: '365日', reading: '365',
+      note: 'ダミー010', explain: '平年は365日で、うるう年は366日。' },
+    { q: '日本で一番面積が大きい湖は？', answer: '琵琶湖', reading: 'びわこ',
+      note: 'ダミー011', explain: '琵琶湖は滋賀県にある、日本で一番面積が大きい湖。' },
+    { q: '地球で一番面積が広い海は？', answer: '太平洋', reading: 'たいへいよう',
+      note: 'ダミー012', explain: '太平洋は、地球の海のうち最も面積が広い大洋。' },
+  ];
+
+  const SESSION_SIZE = 10;
+  const MAX_LEVEL = 4;
+  const TAP_GUARD_MS = 300; // 選択肢が出た直後の連打は無視する
+
+  // 選択肢に使う文字。空欄と同じ種類から選ぶ
+  const POOLS = [
+    'あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわをんがぎぐげござじずぜぞだぢづでどばびぶべぼぱぴぷぺぽぁぃぅぇぉっゃゅょ',
+    'アイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワヲンガギグゲゴザジズゼゾダヂヅデドバビブベボパピプペポァィゥェォッャュョヴー',
+    'ABCDEFGHIJKLMNOPQRSTUVWXYZ',
+    'abcdefghijklmnopqrstuvwxyz',
+    '0123456789',
+  ];
+
+  function poolOf(ch) { return POOLS.find(p => p.includes(ch)) || null; }
+
+  function shuffle(list) {
+    const a = list.slice();
+    for (let i = a.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [a[i], a[j]] = [a[j], a[i]];
+    }
+    return a;
+  }
+
+  // 隠す文字数。n は隠せる文字の数
+  function hideCount(n, level) {
+    if (level >= MAX_LEVEL) return n;
+    const two = Math.max(1, Math.round(n / 3));
+    if (level === 1) return 1;
+    if (level === 2) return two;
+    return Math.max(two, Math.round(n / 2));
+  }
+
+  // 隠す位置を決める。記号は隠さない。focus があればそこから先に選ぶ
+  function pickBlanks(item, level) {
+    const chars = Array.from(item.reading);
+    const hideable = chars.map((c, i) => i).filter(i => poolOf(chars[i]));
+    const focus = (item.focus || []).filter(i => hideable.includes(i));
+    const rest = hideable.filter(i => !focus.includes(i));
+    const ordered = shuffle(focus).concat(shuffle(rest));
+    return ordered.slice(0, hideCount(hideable.length, level)).sort((a, b) => a - b);
+  }
+
+  function makeChoices(correct) {
+    const others = shuffle(Array.from(poolOf(correct)).filter(c => c !== correct)).slice(0, 3);
+    return shuffle([correct].concat(others));
+  }
+
+  // ===== 状態（今の版は保存しない。ページを開き直すと最初に戻る） =====
+  const levels = QUESTIONS.map(() => 1);
+  let nextIndex = 0;
+  let testLevel = 0; // 0 = 記録どおり
+  let session = null;
+  let current = null;
+
+  const app = document.getElementById('app');
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function button(text, className, onClick) {
+    const b = el('button', className, text);
+    b.type = 'button';
+    b.addEventListener('click', onClick);
+    return b;
+  }
+
+  function render(...nodes) {
+    app.replaceChildren(...nodes);
+    window.scrollTo(0, 0);
+  }
+
+  function showHome() {
+    session = null;
+    current = null;
+    const label = el('label', 'note', 'テスト用: 出題レベル ');
+    const select = el('select');
+    ['記録どおり', 'レベル1', 'レベル2', 'レベル3', 'レベル4'].forEach((name, i) => {
+      const option = el('option', '', name);
+      option.value = String(i);
+      select.appendChild(option);
+    });
+    select.value = String(testLevel);
+    select.addEventListener('change', () => { testLevel = Number(select.value); });
+    label.appendChild(select);
+
+    render(
+      el('h1', '', '勉強クイズ'),
+      el('p', '', '答えの読みを、1文字ずつ選んで穴埋めします。これはダミー問題の試作版です。'),
+      button('はじめる（' + SESSION_SIZE + '問）', 'wide primary', startSession),
+      el('p', 'note', 'この版はまだ記録を保存しません。ページを開き直すと、レベルは1に戻ります。'),
+      label
+    );
+  }
+
+  function startSession() {
+    session = { done: 0, correct: 0 };
+    showQuestion();
+  }
+
+  function showQuestion() {
+    const index = nextIndex;
+    const item = QUESTIONS[index];
+    const level = testLevel || levels[index];
+    current = {
+      index, item, level,
+      chars: Array.from(item.reading),
+      blanks: pickBlanks(item, level),
+      step: 0,
+      answered: false,
+    };
+    drawQuestion();
+  }
+
+  function slotsView(wrongAt) {
+    const box = el('div', 'slots');
+    current.chars.forEach((c, i) => {
+      const order = current.blanks.indexOf(i);
+      let cls = 'slot';
+      let text = c;
+      if (order >= 0) {
+        if (wrongAt === i) cls += ' wrong';
+        else if (order < current.step) cls += ' filled';
+        else if (current.answered) cls += ' blank';
+        else {
+          cls += order === current.step ? ' blank current' : ' blank';
+          text = '';
+        }
+      }
+      box.appendChild(el('span', cls, text));
+    });
+    return box;
+  }
+
+  function header() {
+    const top = el('div', 'top');
+    top.appendChild(el('span', '', (session.done + (current.answered ? 0 : 1)) + '問目 ／ レベル' + current.level));
+    top.appendChild(button('やめる', '', showSummary));
+    return top;
+  }
+
+  function drawQuestion() {
+    const choices = el('div', 'choices');
+    const shownAt = Date.now();
+    const correct = current.chars[current.blanks[current.step]];
+    makeChoices(correct).forEach(c => {
+      choices.appendChild(button(c, '', () => {
+        if (Date.now() - shownAt >= TAP_GUARD_MS) choose(c);
+      }));
+    });
+    render(header(), el('p', 'question', current.item.q), slotsView(), choices);
+  }
+
+  function choose(picked) {
+    if (current.answered) return;
+    const position = current.blanks[current.step];
+    if (picked !== current.chars[position]) {
+      finishQuestion(false, picked, position);
+      return;
+    }
+    current.step++;
+    if (current.step === current.blanks.length) finishQuestion(true);
+    else drawQuestion();
+  }
+
+  function finishQuestion(isCorrect, picked, wrongAt) {
+    current.answered = true;
+    session.done++;
+    const before = levels[current.index];
+    if (isCorrect) {
+      session.correct++;
+      // テスト用にレベルを固定したときは、記録を変えない
+      if (!testLevel) levels[current.index] = Math.min(MAX_LEVEL, before + 1);
+    }
+    nextIndex = (current.index + 1) % QUESTIONS.length;
+
+    const nodes = [header(), el('p', 'question', current.item.q)];
+    nodes.push(el('p', 'result ' + (isCorrect ? 'ok' : 'ng'), isCorrect ? '正解！' : '不正解'));
+    nodes.push(slotsView(wrongAt));
+    if (!isCorrect) {
+      nodes.push(el('p', 'detail ng',
+        '選んだ文字「' + picked + '」→ 正しい文字「' + current.chars[wrongAt] + '」'));
+    }
+
+    const card = el('div', 'card');
+    card.appendChild(el('div', 'answer', current.item.answer));
+    card.appendChild(el('div', '', '読み: ' + current.item.reading));
+    if (current.item.note) card.appendChild(el('div', 'note', '補足: ' + current.item.note));
+    nodes.push(card);
+
+    if (current.item.explain) {
+      const explain = el('div', 'card');
+      explain.appendChild(el('span', 'badge', 'AIの下書き'));
+      explain.appendChild(el('p', '', current.item.explain));
+      const link = el('a', 'search wide', 'この解説をGoogleで検索');
+      link.href = 'https://www.google.com/search?q=' + encodeURIComponent(current.item.explain);
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      explain.appendChild(link);
+      nodes.push(explain);
+    }
+
+    const isLast = session.done >= SESSION_SIZE;
+    const next = button(isLast ? '結果を見る' : '次へ', 'wide primary', isLast ? showSummary : showQuestion);
+    // 直前の選択の連打で、解答画面を飛ばさないようにする
+    next.disabled = true;
+    setTimeout(() => { next.disabled = false; }, 500);
+    nodes.push(next);
+    render(...nodes);
+  }
+
+  function showSummary() {
+    const done = session ? session.done : 0;
+    const correct = session ? session.correct : 0;
+    session = null;
+    current = null;
+    render(
+      el('h1', '', 'おつかれさま！'),
+      el('p', 'result', done + '問に取り組みました'),
+      el('p', 'result ok', '正解 ' + correct + '問'),
+      button('もう一度はじめる', 'wide primary', startSession),
+      button('最初の画面へ', 'wide', showHome)
+    );
+  }
+
+  showHome();
+  </script>
 </body>
 </html>
