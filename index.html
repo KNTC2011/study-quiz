@@ -43,6 +43,13 @@
     .search { text-decoration: none; }
     .danger { border-color: #c62828; color: #c62828; }
     .message { background: #fff; border: 2px solid #c98a1b; border-radius: 0.75rem; padding: 0.75rem; }
+    .stamps { text-align: center; }
+    .stamps p { margin: 0.2rem 0; }
+    .big { font-size: 1.2rem; font-weight: bold; }
+    .calendar { display: grid; grid-template-columns: repeat(7, 1fr); gap: 0.2rem; text-align: center; }
+    .day { background: #fff; border: 2px solid transparent; border-radius: 0.4rem; min-height: 3.2rem; font-size: 0.8rem; }
+    .day div:last-child { font-size: 1.3rem; line-height: 1.5; }
+    .day.today { border-color: #e07b00; }
     input[type=file] { display: none; }
     ul { padding-left: 1.2rem; }
   </style>
@@ -93,6 +100,10 @@
   const FLOOR_LEVEL = 3;  // 不正解で下がる下限
   const NO_LENGTH_LEVEL = 5; // 全部を隠し、文字数も見せない
   const TAP_GUARD_MS = 300; // 選択肢が出た直後の連打は無視する
+  const STAMP_GOAL = 10;        // 1日にこの数を解くとスタンプ（正誤は問わない）
+  const STAMPS_PER_TICKET = 7;  // 途切れずに集めたスタンプがこの数になるごとにお休み券
+  const MAX_TICKETS = 2;
+  const DAY_START_HOUR = 4;     // 午前4時より前は前の日
 
   // 選択肢に使う文字。空欄と同じ種類から選ぶ
   const POOLS = [
@@ -178,6 +189,68 @@
       if (i < a.length) mixed.push(a[i]);
     }
     return mixed;
+  }
+
+  // ===== スタンプ・連続日数・お休み券 =====
+  // 保存するのは「日付 → 解いた数」だけ。連続日数などは毎回そこから計算する
+  function pad2(n) { return String(n).padStart(2, '0'); }
+
+  function dayKey(time) {
+    const d = new Date(time);
+    const day = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 12);
+    if (d.getHours() < DAY_START_HOUR) day.setDate(day.getDate() - 1);
+    return day.getFullYear() + '-' + pad2(day.getMonth() + 1) + '-' + pad2(day.getDate());
+  }
+
+  function nextKey(key) {
+    const [y, m, d] = key.split('-').map(Number);
+    return new Date(Date.UTC(y, m - 1, d + 1)).toISOString().slice(0, 10);
+  }
+
+  // run は、お休み券の判定に使うスタンプの数。券を使った日は数えず、0にも戻さない
+  function stampState(days, today) {
+    const stamps = new Set(Object.keys(days).filter(k => days[k] >= STAMP_GOAL));
+    const rest = new Set();
+    let streak = 0, tickets = 0, run = 0;
+    const keys = Array.from(stamps).sort();
+    if (keys.length) {
+      const last = keys[keys.length - 1] > today ? keys[keys.length - 1] : today;
+      for (let k = keys[0]; k <= last; k = nextKey(k)) {
+        if (stamps.has(k)) {
+          streak++;
+          run++;
+          if (run % STAMPS_PER_TICKET === 0 && tickets < MAX_TICKETS) tickets++;
+        } else if (k < today && streak > 0) {
+          // 今日はまだ終わっていないので、過ぎた日だけを判定する
+          if (tickets > 0) {
+            tickets--;
+            rest.add(k);
+          } else {
+            streak = 0;
+            run = 0;
+          }
+        }
+      }
+    }
+    return {
+      stamps, rest, streak, tickets, total: stamps.size,
+      todayCount: days[today] || 0,
+      untilTicket: STAMPS_PER_TICKET - (run % STAMPS_PER_TICKET),
+    };
+  }
+
+  function isValidDay(key, count) {
+    return /^\d{4}-\d{2}-\d{2}$/.test(key) && !Number.isNaN(Date.parse(key)) &&
+      new Date(Date.parse(key)).toISOString().slice(0, 10) === key &&
+      Number.isInteger(count) && count > 0;
+  }
+
+  function cleanDays(raw) {
+    const result = {};
+    Object.keys(raw || {}).forEach(key => {
+      if (isValidDay(key, raw[key])) result[key] = raw[key];
+    });
+    return result;
   }
 
   // ===== 読み込むファイルの確認 =====
@@ -278,8 +351,9 @@
       const p = store.get('progress');
       const m = store.get('meta');
       const r = store.get('revision');
+      const d = store.get('days');
       tx.oncomplete = () => resolve({
-        questions: q.result, progress: p.result, meta: m.result, revision: r.result || 0,
+        questions: q.result, progress: p.result, meta: m.result, revision: r.result || 0, days: d.result,
       });
       tx.onerror = tx.onabort = () => reject(tx.error);
     });
@@ -337,6 +411,7 @@
     imported = saved.questions || [];
     progress = cleanProgress(saved.progress);
     meta = saved.meta || {};
+    days = cleanDays(saved.days);
     revision = saved.revision;
   }
 
@@ -356,6 +431,8 @@
   let imported = [];   // 読み込んだ問題（登録順）
   let progress = {};   // 問題ごとの記録
   let meta = {};
+  let days = {};       // 日付ごとの解いた数
+  let homeDay = null;  // 最初の画面を表示しているときの日付
   let saveFailed = false;
   let testLevel = 0;   // 0 = 問題ごと
   let testIndex = 0;   // テスト用レベルのときは、前から順に出す
@@ -382,6 +459,7 @@
   }
 
   function render(...nodes) {
+    homeDay = null;
     app.replaceChildren(...nodes);
     window.scrollTo(0, 0);
   }
@@ -407,13 +485,64 @@
     ];
     if (!imported.length) nodes.push(el('p', 'note', '今はお試し用のダミー問題が出ます。'));
     if (saveFailed) nodes.push(el('p', 'message ng', '記録を保存できない状態です。ページを開き直してください。'));
+    const today = dayKey(Date.now());
+    nodes.push(stampCard(today));
     nodes.push(
       button('はじめる（' + count + '問）', 'wide primary', startSession),
+      button('カレンダー', 'wide', () => showCalendar()),
       button('データの管理', 'wide', () => showData()),
       el('p', 'note', '記録はこのスマホの中に保存します。テスト用にレベルを指定している間は、記録しません。'),
       label
     );
     render(...nodes);
+    homeDay = today;
+  }
+
+  function stampCard(today) {
+    const state = stampState(days, today);
+    const card = el('div', 'card stamps');
+    card.appendChild(el('p', 'big', state.todayCount >= STAMP_GOAL
+      ? '💮 今日のスタンプ獲得！'
+      : '今日: ' + state.todayCount + ' / ' + STAMP_GOAL + '問'));
+    card.appendChild(el('p', '', '連続 ' + state.streak + '日 ／ 累計 ' + state.total + '日'));
+    card.appendChild(el('p', '', 'お休み券 ' + state.tickets + '枚' + (state.tickets >= MAX_TICKETS
+      ? '（上限）' : '（次の1枚まで、スタンプあと' + state.untilTicket + '個）')));
+    const yesterday = Array.from(state.rest).find(k => nextKey(k) === today);
+    if (yesterday) card.appendChild(el('p', 'note', 'きのうはお休み券を使って、連続を保ちました。'));
+    if (!imported.length) card.appendChild(el('p', 'note', 'ダミー問題はスタンプの数に入りません。'));
+    return card;
+  }
+
+  // month は表示する月の1日。省略すると今日の月
+  function showCalendar(month) {
+    const today = dayKey(Date.now());
+    const state = stampState(days, today);
+    const first = month || new Date(Number(today.slice(0, 4)), Number(today.slice(5, 7)) - 1, 1);
+    const year = first.getFullYear();
+    const m = first.getMonth();
+    const grid = el('div', 'calendar');
+    '日月火水木金土'.split('').forEach(name => grid.appendChild(el('div', 'note', name)));
+    for (let i = 0; i < first.getDay(); i++) grid.appendChild(el('div'));
+    const length = new Date(year, m + 1, 0).getDate();
+    for (let n = 1; n <= length; n++) {
+      const key = year + '-' + pad2(m + 1) + '-' + pad2(n);
+      const cell = el('div', key === today ? 'day today' : 'day');
+      cell.append(el('div', '', String(n)),
+        el('div', '', state.stamps.has(key) ? '💮' : state.rest.has(key) ? '休' : ''));
+      grid.appendChild(cell);
+    }
+    const move = el('div', 'top');
+    move.append(
+      button('← 前の月', '', () => showCalendar(new Date(year, m - 1, 1))),
+      el('strong', '', year + '年' + (m + 1) + '月'),
+      button('次の月 →', '', () => showCalendar(new Date(year, m + 1, 1)))
+    );
+    render(
+      el('h1', '', 'カレンダー'), move, grid,
+      el('p', 'note', '💮 スタンプ（1日' + STAMP_GOAL + '問）　休 お休み券を使った日'),
+      el('p', 'note', '1日の区切りは午前' + DAY_START_HOUR + '時です。'),
+      button('最初の画面へ', 'wide primary', showHome)
+    );
   }
 
   function fileButton(text, onText) {
@@ -530,7 +659,7 @@
       return;
     }
     const now = Date.now();
-    const data = { type: BACKUP_FILE_TYPE, version: 1, savedAt: now, questions: imported, progress };
+    const data = { type: BACKUP_FILE_TYPE, version: 1, savedAt: now, questions: imported, progress, days };
     const url = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: 'application/json' }));
     const d = new Date(now);
     const two = n => String(n).padStart(2, '0');
@@ -561,13 +690,28 @@
     if (!checked.valid.length) {
       throw new Error('問題が入っていないバックアップのため、復元しません。');
     }
+    // スタンプの機能がない版のバックアップには days がない。そのときは今のスタンプを残す
+    const hasDays = data.days !== undefined;
+    if (hasDays && (!data.days || typeof data.days !== 'object' || Array.isArray(data.days) ||
+        Object.keys(cleanDays(data.days)).length !== Object.keys(data.days).length)) {
+      throw new Error('バックアップの中に読めないスタンプの記録があるため、復元しません。');
+    }
+    const stampCount = source => stampState(source, dayKey(Date.now())).total;
     confirmScreen('復元の確認', [
       el('p', '', 'バックアップの日時: ' + (data.savedAt ? dateText(data.savedAt) : '不明')),
       el('p', '', 'バックアップ: 問題' + checked.valid.length + '問、記録' + Object.keys(restored).length + '件'),
       el('p', '', '今のデータ: 問題' + imported.length + '問、記録' + Object.keys(progress).length + '件'),
-      el('p', 'message ng', '今の問題と記録は、バックアップの内容に置き換わります。'),
+      el('p', '', hasDays
+        ? 'スタンプ: バックアップ ' + stampCount(cleanDays(data.days)) + '日分／今 ' + stampCount(days) + '日分'
+        : 'このバックアップにはスタンプの記録がないため、今のスタンプは残ります。'),
+      el('p', 'message ng', hasDays
+        ? '今の問題・記録・スタンプは、バックアップの内容に置き換わります。'
+        : '今の問題と記録は、バックアップの内容に置き換わります。'),
     ], '置き換えて復元する', 'danger', async () => {
-      await write({ questions: checked.valid, progress: restored });
+      // 確認画面を開いた後の最新の値を使う
+      const restoredDays = hasDays ? cleanDays(data.days) : days;
+      await write({ questions: checked.valid, progress: restored, days: restoredDays });
+      days = restoredDays;
       imported = checked.valid;
       progress = restored;
       testIndex = 0;
@@ -577,10 +721,11 @@
 
   function confirmDelete() {
     confirmScreen('すべて消す確認', [
-      el('p', '', '問題' + imported.length + '問と、記録' + Object.keys(progress).length + '件を消します。'),
+      el('p', '', '問題' + imported.length + '問と、記録' + Object.keys(progress).length + '件、スタンプ' + stampState(days, dayKey(Date.now())).total + '日分を消します。'),
       el('p', 'message ng', '消すと元に戻せません。必要なら、先にバックアップを保存してください。'),
     ], 'すべて消す', 'danger', async () => {
-      await write({ questions: [], progress: {} });
+      await write({ questions: [], progress: {}, days: {} });
+      days = {};
       imported = [];
       progress = {};
       testIndex = 0;
@@ -673,6 +818,7 @@
     current.answered = true;
     session.done++;
     if (isCorrect) session.correct++;
+    const stampNews = [];
     if (testLevel) {
       testIndex = (testIndex + 1) % activeQuestions().length;
     } else {
@@ -685,7 +831,17 @@
         correct: old.correct + (isCorrect ? 1 : 0),
         lastAt: Date.now(),
       };
-      write({ progress }).then(() => { saveFailed = false; }, error => {
+      // お試し用のダミー問題は、スタンプの数に入れない
+      if (imported.length) {
+        const today = dayKey(Date.now());
+        const before = stampState(days, today);
+        days[today] = (days[today] || 0) + 1;
+        if (days[today] === STAMP_GOAL) {
+          stampNews.push('💮 今日のスタンプを獲得！');
+          if (stampState(days, today).tickets > before.tickets) stampNews.push('お休み券を1枚もらいました！');
+        }
+      }
+      write({ progress, days }).then(() => { saveFailed = false; }, error => {
         if (error.conflict) { showConflict(); return; }
         saveFailed = true;
         app.prepend(el('p', 'message ng', '記録を保存できませんでした。'));
@@ -695,6 +851,7 @@
     const nodes = [header(), el('p', 'question', current.item.q)];
     nodes.push(el('p', 'result ' + (isCorrect ? 'ok' : 'ng'), isCorrect ? '正解！' : '不正解'));
     nodes.push(slotsView(wrongAt));
+    stampNews.forEach(text => nodes.push(el('p', 'message ok big', text)));
     if (!isCorrect) {
       nodes.push(el('p', 'detail ng',
         '選んだ文字「' + picked + '」→ 正しい文字「' + current.chars[wrongAt] + '」'));
@@ -761,6 +918,8 @@
     if (document.visibilityState !== 'visible' || !db || session) return;
     const saved = await readAll().catch(() => null);
     if (saved && saved.revision !== revision && !session) init();
+    // 日付が変わっていたら、最初の画面のスタンプの表示を作り直す
+    else if (homeDay && homeDay !== dayKey(Date.now())) showHome();
   });
 
   init();
