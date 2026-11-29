@@ -90,6 +90,7 @@
   const QUESTION_FILE_TYPE = 'study-quiz-questions';
   const BACKUP_FILE_TYPE = 'study-quiz-backup';
   const MAX_LEVEL = 5;
+  const FLOOR_LEVEL = 3;  // 不正解で下がる下限
   const NO_LENGTH_LEVEL = 5; // 全部を隠し、文字数も見せない
   const TAP_GUARD_MS = 300; // 選択肢が出た直後の連打は無視する
 
@@ -118,6 +119,13 @@
       [a[i], a[j]] = [a[j], a[i]];
     }
     return a;
+  }
+
+  // 次のレベル。正解で1つ上がる。不正解は1つ下がるが、下がるのは FLOOR_LEVEL まで
+  // （FLOOR_LEVEL 以下のときは変わらない）
+  function nextLevel(level, isCorrect) {
+    if (isCorrect) return Math.min(MAX_LEVEL, level + 1);
+    return level > FLOOR_LEVEL ? level - 1 : level;
   }
 
   // 隠す文字数。n は隠せる文字の数
@@ -672,7 +680,7 @@
       const id = current.item.id;
       const old = progress[id] || { level: 1, tries: 0, correct: 0 };
       progress[id] = {
-        level: isCorrect ? Math.min(MAX_LEVEL, old.level + 1) : old.level,
+        level: nextLevel(old.level, isCorrect),
         tries: old.tries + 1,
         correct: old.correct + (isCorrect ? 1 : 0),
         lastAt: Date.now(),
