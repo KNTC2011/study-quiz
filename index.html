@@ -54,6 +54,10 @@
     .day { background: #fff; border: 2px solid transparent; border-radius: 0.4rem; min-height: 3.2rem; font-size: 0.8rem; }
     .day div:last-child { font-size: 1.3rem; line-height: 1.5; }
     .day.today { border-color: #e07b00; }
+    .chips { display: grid; grid-template-columns: repeat(auto-fill, minmax(5rem, 1fr)); gap: 0.5rem; }
+    .chips button { padding: 0.7rem 0.2rem; font-size: 1.05rem; }
+    button.on { background: #f2a922; font-weight: bold; }
+    button .note { color: inherit; }
     input[type=file] { display: none; }
     ul { padding-left: 1.2rem; }
   </style>
@@ -96,8 +100,24 @@
 
   DUMMY_QUESTIONS.forEach(item => { item.id = 'dummy:' + item.note; });
 
-  const SESSION_SIZE = 10;
-  const NEW_PER_SESSION = 5;
+  const BATCH_SIZE = 10;  // 時間制・無制限のときに、まとめて用意する問題数
+
+  // ===== プレイ条件 =====
+  const LENGTHS = [
+    { id: 'q5', label: '5問', count: 5 },
+    { id: 'q10', label: '10問', count: 10 },
+    { id: 'q30', label: '30問', count: 30 },
+    { id: 't1', label: '1分', seconds: 60 },
+    { id: 't3', label: '3分', seconds: 180 },
+    { id: 't5', label: '5分', seconds: 300 },
+    { id: 'free', label: '無制限' },
+  ];
+  const ORDERS = [
+    { id: 'mix', label: 'おまかせ', note: '新しい問題と解いた問題を半々' },
+    { id: 'new', label: '新しい問題から', note: '未出題を登録順に先に出す' },
+    { id: 'weak', label: '苦手から', note: 'レベルの低い問題を先に出す' },
+    { id: 'random', label: 'ランダム', note: '全部の問題からばらばらに出す' },
+  ];
   const QUESTION_FILE_TYPE = 'study-quiz-questions';
   const BACKUP_FILE_TYPE = 'study-quiz-backup';
   const MAX_LEVEL = 5;
@@ -175,16 +195,23 @@
     return shuffle([correct].concat(others));
   }
 
-  // ===== 10問の選び方: 新しい問題5問 + 解いた問題5問 =====
-  // 新しい問題は登録順。解いた問題はレベルが低い順、同じなら長く出ていない順
-  function chooseSession(questions, progress) {
-    const fresh = questions.filter(q => !progress[q.id]);
-    const seen = questions.filter(q => progress[q.id]).sort((a, b) =>
+  // ===== 出題の選び方 =====
+  // 新しい問題は登録順。解いた問題はレベルが低い順、同じなら長く出ていない順。
+  // excluded: このプレイで用意済みの問題（出し切ったら、全部から選び直す）
+  function chooseQuestions(questions, progress, size, order, excluded) {
+    let pool = questions.filter(q => !excluded.has(q.id));
+    if (!pool.length) pool = questions;
+    const n = Math.min(size, pool.length);
+    const fresh = pool.filter(q => !progress[q.id]);
+    const seen = pool.filter(q => progress[q.id]).sort((a, b) =>
       (progress[a.id].level - progress[b.id].level) || (progress[a.id].lastAt - progress[b.id].lastAt));
-    const size = Math.min(SESSION_SIZE, questions.length);
-    let newCount = Math.min(NEW_PER_SESSION, fresh.length);
-    const seenCount = Math.min(size - newCount, seen.length);
-    newCount = Math.min(size - seenCount, fresh.length);
+    if (order === 'random') return shuffle(pool).slice(0, n);
+    if (order === 'new') return fresh.concat(seen).slice(0, n);
+    if (order === 'weak') return seen.concat(fresh).slice(0, n);
+    // おまかせ: 新しい問題と解いた問題を半々（足りない側は、もう一方で補う）
+    let newCount = Math.min(Math.ceil(n / 2), fresh.length);
+    const seenCount = Math.min(n - newCount, seen.length);
+    newCount = Math.min(n - seenCount, fresh.length);
     const a = seen.slice(0, seenCount);
     const b = fresh.slice(0, newCount);
     const mixed = [];
@@ -486,6 +513,45 @@
     window.scrollTo(0, 0);
   }
 
+  // 保存された条件。壊れていたら初期値（10問・おまかせ）
+  function currentSettings() {
+    const saved = (meta && meta.settings) || {};
+    return {
+      length: LENGTHS.some(l => l.id === saved.length) ? saved.length : 'q10',
+      order: ORDERS.some(o => o.id === saved.order) ? saved.order : 'mix',
+    };
+  }
+
+  function showSettings() {
+    const choice = currentSettings();
+    const draw = () => {
+      const lengths = el('div', 'chips');
+      LENGTHS.forEach(l => {
+        lengths.appendChild(button(l.label, choice.length === l.id ? 'on' : '', () => { choice.length = l.id; draw(); }));
+      });
+      const orders = el('div');
+      ORDERS.forEach(o => {
+        const b = button(o.label, 'wide' + (choice.order === o.id ? ' on' : ''), () => { choice.order = o.id; draw(); });
+        b.appendChild(el('div', 'note', o.note));
+        orders.appendChild(b);
+      });
+      render(
+        el('h1', '', 'プレイ条件'),
+        el('p', 'big', '長さ'), lengths,
+        el('p', 'note', '時間制は、時間が切れても今の問題は最後まで解いて、その問題で終了します。'),
+        el('p', 'big', '出題順'), orders,
+        button('この条件ではじめる', 'wide primary', async event => {
+          event.currentTarget.disabled = true;   // 二度押しで2回始まらないようにする
+          meta = Object.assign({}, meta, { settings: { length: choice.length, order: choice.order } });
+          try { await writeMeta(meta); } catch (e) { /* 次回に引き継がれないだけ */ }
+          startSession();
+        }),
+        button('戻る', 'wide', showHome)
+      );
+    };
+    draw();
+  }
+
   function showHome() {
     session = null;
     current = null;
@@ -500,7 +566,9 @@
     select.addEventListener('change', () => { testLevel = Number(select.value); });
     label.appendChild(select);
 
-    const count = Math.min(SESSION_SIZE, activeQuestions().length);
+    const settings = currentSettings();
+    const lengthInfo = LENGTHS.find(l => l.id === settings.length);
+    const orderInfo = ORDERS.find(o => o.id === settings.order);
     const nodes = [
       el('h1', '', '勉強クイズ'),
       el('p', '', '答えの読みを、1文字ずつ選んで穴埋めします。'),
@@ -510,7 +578,9 @@
     const today = dayKey(Date.now());
     nodes.push(stampCard(today));
     nodes.push(
-      button('はじめる（' + count + '問）', 'wide primary', startSession),
+      button('はじめる（' + lengthInfo.label + '）', 'wide primary', startSession),
+      el('p', 'note', '出題順: ' + orderInfo.label + '（' + orderInfo.note + '）'),
+      button('条件を変える', 'wide', showSettings),
       button('カレンダー', 'wide', () => showCalendar()),
       button('データの管理', 'wide', () => showData()),
       el('p', 'note', '記録はこのスマホの中に保存します。テスト用にレベルを指定している間は、記録しません。'),
@@ -883,19 +953,54 @@
   }
 
   function startSession() {
-    const questions = activeQuestions();
-    let queue;
-    if (testLevel) {
-      const size = Math.min(SESSION_SIZE, questions.length);
-      queue = Array.from({ length: size }, (_, i) => questions[(testIndex + i) % questions.length]);
-    } else {
-      queue = chooseSession(questions, progress);
-    }
-    session = { done: 0, correct: 0, queue };
+    const settings = currentSettings();
+    const length = LENGTHS.find(l => l.id === settings.length);
+    session = {
+      done: 0, correct: 0, queue: [], used: new Set(), order: settings.order, length,
+      startedAt: Date.now(), testStart: testIndex,
+    };
+    addBatch(length.count || BATCH_SIZE);
     showQuestion();
   }
 
+  // 出す問題を後ろに足す。個数制は最初に全部用意し、時間制・無制限は足りなくなるたびに足す
+  function addBatch(size) {
+    const questions = activeQuestions();
+    let batch;
+    if (testLevel) {
+      const n = Math.min(size, questions.length);
+      batch = Array.from({ length: n }, (_, i) => questions[(session.testStart + session.queue.length + i) % questions.length]);
+    } else {
+      batch = chooseQuestions(questions, progress, size, session.order, session.used);
+    }
+    batch.forEach(q => session.used.add(q.id));
+    session.queue.push(...batch);
+  }
+
+  // このプレイが終わりか（個数制: 全部解いた／時間制: 時間が切れた）
+  function sessionOver() {
+    const length = session.length;
+    if (length.count) return session.done >= session.queue.length;
+    if (length.seconds) return Date.now() - session.startedAt >= length.seconds * 1000;
+    return false;
+  }
+
+  function timerText() {
+    const left = Math.ceil((session.length.seconds * 1000 - (Date.now() - session.startedAt)) / 1000);
+    if (left <= 0) return '時間切れ（この問題で終了）';
+    return '残り ' + Math.floor(left / 60) + ':' + pad2(left % 60);
+  }
+
+  setInterval(() => {
+    const node = document.getElementById('timer');
+    if (node && session && session.length.seconds) node.textContent = timerText();
+    // 解答画面で時間が切れたら、ボタンを「結果を見る」に変える
+    const next = document.getElementById('next-button');
+    if (next && session && sessionOver()) next.textContent = '結果を見る';
+  }, 500);
+
   function showQuestion() {
+    if (session.done >= session.queue.length) addBatch(BATCH_SIZE);
     const item = session.queue[session.done];
     const level = testLevel || (progress[item.id] ? progress[item.id].level : 1);
     current = {
@@ -935,7 +1040,14 @@
 
   function header() {
     const top = el('div', 'top');
-    top.appendChild(el('span', '', (session.done + (current.answered ? 0 : 1)) + '問目 ／ レベル' + current.level));
+    const number = session.done + (current.answered ? 0 : 1);
+    const total = session.length.count ? ' / ' + session.queue.length : '';
+    top.appendChild(el('span', '', number + total + '問目 ／ レベル' + current.level));
+    if (session.length.seconds) {
+      const timer = el('span', 'note', timerText());
+      timer.id = 'timer';
+      top.appendChild(timer);
+    }
     top.appendChild(button('やめる', '', showSummary));
     return top;
   }
@@ -1025,8 +1137,10 @@
       nodes.push(explain);
     }
 
-    const isLast = session.done >= session.queue.length;
-    const next = button(isLast ? '結果を見る' : '次へ', 'wide primary', isLast ? showSummary : showQuestion);
+    // 解答画面を見ている間に時間が切れることがあるので、押した時にも判定し直す
+    const next = button(sessionOver() ? '結果を見る' : '次へ', 'wide primary',
+      () => { if (sessionOver()) showSummary(); else showQuestion(); });
+    next.id = 'next-button';
     // 直前の選択の連打で、解答画面を飛ばさないようにする
     next.disabled = true;
     setTimeout(() => { next.disabled = false; }, 500);
@@ -1037,12 +1151,14 @@
   function showSummary() {
     const done = session ? session.done : 0;
     const correct = session ? session.correct : 0;
+    const seconds = session ? Math.round((Date.now() - session.startedAt) / 1000) : 0;
     session = null;
     current = null;
     render(
       el('h1', '', 'おつかれさま！'),
       el('p', 'result', done + '問に取り組みました'),
       el('p', 'result ok', '正解 ' + correct + '問'),
+      el('p', 'note', 'かかった時間: ' + Math.floor(seconds / 60) + '分' + pad2(seconds % 60) + '秒'),
       button('もう一度はじめる', 'wide primary', startSession),
       button('最初の画面へ', 'wide', showHome)
     );
