@@ -3,6 +3,10 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f2a922">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon-192.png">
+  <link rel="apple-touch-icon" href="icon-192.png">
   <title>勉強クイズ</title>
   <style>
     * { box-sizing: border-box; }
@@ -1069,6 +1073,14 @@
   });
 
   init();
+
+  // 電波がなくてもアプリを開けるように、画面の保存（サービスワーカー）を登録する。
+  // 失敗してもアプリ自体の動作には影響しない
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('sw.js').catch(() => {});
+    });
+  }
   </script>
 </body>
 </html>
