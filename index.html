@@ -253,6 +253,20 @@
     return result;
   }
 
+  // ===== 読みがおかしい印 =====
+  // 問題のID → { at: 印を付けた時刻 }
+  function newFlags(source) { return Object.assign(Object.create(null), source); }
+
+  function cleanFlags(raw) {
+    const result = newFlags();
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return result;
+    Object.keys(raw).forEach(id => {
+      const f = raw[id];
+      if (f && typeof f === 'object' && Number.isFinite(f.at)) result[id] = { at: f.at };
+    });
+    return result;
+  }
+
   // ===== 読み込むファイルの確認 =====
   function textOf(value) { return typeof value === 'string' ? value.trim() : ''; }
 
@@ -352,8 +366,10 @@
       const m = store.get('meta');
       const r = store.get('revision');
       const d = store.get('days');
+      const f = store.get('flags');
       tx.oncomplete = () => resolve({
         questions: q.result, progress: p.result, meta: m.result, revision: r.result || 0, days: d.result,
+        flags: f.result,
       });
       tx.onerror = tx.onabort = () => reject(tx.error);
     });
@@ -412,6 +428,7 @@
     progress = cleanProgress(saved.progress);
     meta = saved.meta || {};
     days = cleanDays(saved.days);
+    flags = cleanFlags(saved.flags);
     revision = saved.revision;
   }
 
@@ -432,6 +449,7 @@
   let progress = {};   // 問題ごとの記録
   let meta = {};
   let days = {};       // 日付ごとの解いた数
+  let flags = newFlags(); // 読みがおかしい印
   let homeDay = null;  // 最初の画面を表示しているときの日付
   let saveFailed = false;
   let testLevel = 0;   // 0 = 問題ごと
@@ -580,6 +598,7 @@
     nodes.push(
       el('p', '', '読み込んだ問題: ' + imported.length + '問'),
       fileButton('問題ファイルを読み込む', previewImport),
+      button('読みの印の一覧（' + flaggedItems().length + '件）', 'wide', () => showFlags()),
       button('バックアップを保存', 'wide', saveBackup),
       el('p', 'note', meta.lastBackupAt ? '前回バックアップを作った日時: ' + dateText(meta.lastBackupAt) : 'バックアップはまだ作っていません。'),
       fileButton('バックアップから復元', previewRestore),
@@ -616,6 +635,101 @@
     return list;
   }
 
+  // ===== 読みがおかしい印の一覧 =====
+  function flaggedItems() { return imported.filter(q => flags[q.id]); }
+
+  // 印を付ける／外す。保存できたときだけ画面の持つ値を変える
+  // change は、今の印のコピーを書き換える関数。保存の前に画面側の値も更新する
+  async function changeFlags(change) {
+    const before = flags;
+    const next = newFlags(before);
+    change(next);
+    flags = next;
+    try { await write({ flags: next }); }
+    catch (e) {
+      if (flags === next) flags = before;
+      throw e;
+    }
+  }
+
+  function flagCount() { return flaggedItems().length; }
+
+  function flagButton(item) {
+    const b = el('button', 'wide');
+    b.type = 'button';
+    const paint = () => {
+      b.textContent = flags[item.id] ? '🚩 読みの印を外す' : '🚩 読みがおかしい';
+      b.classList.toggle('danger', !!flags[item.id]);
+    };
+    paint();
+    b.addEventListener('click', async () => {
+      b.disabled = true;
+      try {
+        await changeFlags(next => { if (next[item.id]) delete next[item.id]; else next[item.id] = { at: Date.now() }; });
+      } catch (e) {
+        if (e.conflict) { showConflict(); return; }
+        b.insertAdjacentElement('afterend', el('p', 'message ng', '印を保存できませんでした。'));
+      }
+      paint();
+      b.disabled = false;
+    });
+    return b;
+  }
+
+  function showFlags(message, isError) {
+    const items = flaggedItems();
+    const nodes = [el('h1', '', '読みの印の一覧')];
+    if (message) nodes.push(el('p', 'message ' + (isError ? 'ng' : 'ok'), message));
+    if (!items.length) {
+      nodes.push(el('p', '', '印を付けた問題はありません。'));
+    } else {
+      nodes.push(el('p', '', items.length + '問に印が付いています。'));
+      items.forEach(q => {
+        const card = el('div', 'card');
+        card.append(el('div', 'note', q.note || '（補足なし）'), el('div', '', q.q),
+          el('div', 'answer', q.answer), el('div', '', '読み: ' + q.reading));
+        card.appendChild(button('印を外す', 'wide', async () => {
+          try { await changeFlags(next => { delete next[q.id]; }); showFlags(); }
+          catch (e) {
+            if (e.conflict) showConflict();
+            else showFlags('印を外せませんでした。', true);
+          }
+        }));
+        nodes.push(card);
+      });
+      nodes.push(
+        button('一覧をテキストで保存', 'wide primary', () => saveFlagList(items)),
+        el('p', 'note', '保存したファイルをチャットに添付すると、読みを直した問題ファイルを作れます。'),
+        button('印をすべて外す', 'wide danger', () => confirmScreen('印をすべて外す確認',
+          [el('p', '', '印を付けた' + flagCount() + '件を、すべて外します。')],
+          '外す', 'danger', async () => { await changeFlags(next => { Object.keys(next).forEach(id => { delete next[id]; }); }); return '印をすべて外しました。'; }))
+      );
+    }
+    nodes.push(button('データの管理へ', 'wide', () => showData()));
+    render(...nodes);
+  }
+
+  function saveFlagList(items) {
+    const now = Date.now();
+    const lines = ['読みがおかしい問題（' + items.length + '問）', '作成: ' + dateText(now), ''];
+    items.forEach((q, i) => {
+      lines.push((i + 1) + '.', '補足: ' + q.note, '問題: ' + q.q, '答え: ' + q.answer,
+        '読み: ' + q.reading, 'ID: ' + q.id, '');
+    });
+    const url = URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/plain' }));
+    const d = new Date(now);
+    const two = n => String(n).padStart(2, '0');
+    const link = el('a');
+    link.href = url;
+    link.download = 'study-quiz-reading-flags-' + d.getFullYear() + two(d.getMonth() + 1) + two(d.getDate()) +
+      '-' + two(d.getHours()) + two(d.getMinutes()) + '.txt';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    showFlags('一覧を保存しました。ダウンロードのフォルダを確認してください。');
+  }
+
   function previewImport(text) {
     const data = parseFile(text, QUESTION_FILE_TYPE);
     const checked = checkQuestions(data.questions);
@@ -632,15 +746,23 @@
         el('div', 'answer', first.answer), el('div', '', '読み: ' + first.reading));
       body.push(card, el('p', 'note', 'これまでの記録は残ります。ファイルにない問題も消えません。'));
     }
+    // 読みが変わった問題は、直したものとして印を外す
+    const oldReading = new Map(imported.map(q => [q.id, q.reading]));
+    const fixedIds = checked.valid.filter(q => flags[q.id] && oldReading.has(q.id) && oldReading.get(q.id) !== q.reading)
+      .map(q => q.id);
+    if (fixedIds.length) body.push(el('p', '', '読みが変わった' + fixedIds.length + '問は、読みの印が外れます。'));
     const canImport = merged.added + merged.updated > 0;
     if (!canImport) body.push(el('p', '', '読み込む変更はありません。'));
     confirmScreen('読み込みの確認', body, canImport ? '読み込む' : '', 'primary', async () => {
       // お試し用のダミー問題の記録は、ここで消す
       const kept = {};
       Object.keys(progress).filter(id => !id.startsWith('dummy:')).forEach(id => { kept[id] = progress[id]; });
-      await write({ questions: merged.list, progress: kept });
+      const keptFlags = newFlags(flags);
+      fixedIds.forEach(id => { delete keptFlags[id]; });
+      await write({ questions: merged.list, progress: kept, flags: keptFlags });
       imported = merged.list;
       progress = kept;
+      flags = keptFlags;
       testIndex = 0;
       return '読み込みました。';
     });
@@ -659,7 +781,7 @@
       return;
     }
     const now = Date.now();
-    const data = { type: BACKUP_FILE_TYPE, version: 1, savedAt: now, questions: imported, progress, days };
+    const data = { type: BACKUP_FILE_TYPE, version: 1, savedAt: now, questions: imported, progress, days, flags };
     const url = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: 'application/json' }));
     const d = new Date(now);
     const two = n => String(n).padStart(2, '0');
@@ -696,6 +818,13 @@
         Object.keys(cleanDays(data.days)).length !== Object.keys(data.days).length)) {
       throw new Error('バックアップの中に読めないスタンプの記録があるため、復元しません。');
     }
+    // 印の機能がない版のバックアップには flags がない。そのときは今の印を残す
+    const hasFlags = data.flags !== undefined;
+    if (hasFlags && (!data.flags || typeof data.flags !== 'object' || Array.isArray(data.flags) ||
+        Object.keys(cleanFlags(data.flags)).length !== Object.keys(data.flags).length)) {
+      throw new Error('バックアップの中に読めない読みの印があるため、復元しません。');
+    }
+    const restoredIds = new Set(checked.valid.map(q => q.id));
     const stampCount = source => stampState(source, dayKey(Date.now())).total;
     confirmScreen('復元の確認', [
       el('p', '', 'バックアップの日時: ' + (data.savedAt ? dateText(data.savedAt) : '不明')),
@@ -704,14 +833,29 @@
       el('p', '', hasDays
         ? 'スタンプ: バックアップ ' + stampCount(cleanDays(data.days)) + '日分／今 ' + stampCount(days) + '日分'
         : 'このバックアップにはスタンプの記録がないため、今のスタンプは残ります。'),
+      el('p', '', hasFlags
+        ? '読みの印: バックアップ ' + Object.keys(cleanFlags(data.flags)).filter(id => restoredIds.has(id)).length +
+          '件／今 ' + flagCount() + '件'
+        : 'このバックアップには読みの印の記録がないため、今の印は残ります。'),
       el('p', 'message ng', hasDays
-        ? '今の問題・記録・スタンプは、バックアップの内容に置き換わります。'
+        ? '今の問題・記録・スタンプ・読みの印は、バックアップの内容に置き換わります。'
         : '今の問題と記録は、バックアップの内容に置き換わります。'),
     ], '置き換えて復元する', 'danger', async () => {
       // 確認画面を開いた後の最新の値を使う
       const restoredDays = hasDays ? cleanDays(data.days) : days;
-      await write({ questions: checked.valid, progress: restored, days: restoredDays });
+      const restoredFlags = newFlags();
+      const sourceFlags = hasFlags ? cleanFlags(data.flags) : flags;
+      const nowReading = new Map(imported.map(q => [q.id, q.reading]));
+      const backupReading = new Map(checked.valid.map(q => [q.id, q.reading]));
+      Object.keys(sourceFlags).forEach(id => {
+        if (!backupReading.has(id)) return;
+        // 今の印を残すときは、バックアップ側で読みが違う問題の印は外す
+        if (!hasFlags && nowReading.get(id) !== backupReading.get(id)) return;
+        restoredFlags[id] = sourceFlags[id];
+      });
+      await write({ questions: checked.valid, progress: restored, days: restoredDays, flags: restoredFlags });
       days = restoredDays;
+      flags = restoredFlags;
       imported = checked.valid;
       progress = restored;
       testIndex = 0;
@@ -721,11 +865,12 @@
 
   function confirmDelete() {
     confirmScreen('すべて消す確認', [
-      el('p', '', '問題' + imported.length + '問と、記録' + Object.keys(progress).length + '件、スタンプ' + stampState(days, dayKey(Date.now())).total + '日分を消します。'),
+      el('p', '', '問題' + imported.length + '問と、記録' + Object.keys(progress).length + '件、スタンプ' + stampState(days, dayKey(Date.now())).total + '日分、読みの印' + flagCount() + '件を消します。'),
       el('p', 'message ng', '消すと元に戻せません。必要なら、先にバックアップを保存してください。'),
     ], 'すべて消す', 'danger', async () => {
-      await write({ questions: [], progress: {}, days: {} });
+      await write({ questions: [], progress: {}, days: {}, flags: {} });
       days = {};
+      flags = newFlags();
       imported = [];
       progress = {};
       testIndex = 0;
@@ -862,6 +1007,7 @@
     card.appendChild(el('div', '', '読み: ' + current.item.reading));
     if (current.item.note) card.appendChild(el('div', 'note', '補足: ' + current.item.note));
     nodes.push(card);
+    if (!current.item.id.startsWith('dummy:')) nodes.push(flagButton(current.item));
 
     if (current.item.explain) {
       const explain = el('div', 'card');
