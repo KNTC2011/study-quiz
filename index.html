@@ -504,6 +504,12 @@
         };
         const rd = cleanCorrectDays(p.rd);
         if (rd) result[id].rd = rd;
+        const rc = cleanCorrectDays(p.rc);
+        if (rc) result[id].rc = rc;
+        // 4択で答えた回数と正解数（tries・correct の内数）
+        const ct = Math.max(0, Math.min(Number(p.ct) || 0, result[id].tries));
+        const cc = Math.max(0, Math.min(Number(p.cc) || 0, ct, correct));
+        if (ct) { result[id].ct = ct; result[id].cc = cc; }
       }
     });
     return result;
@@ -516,28 +522,35 @@
     { name: '銅', icon: '🥉' }, { name: '銀', icon: '🥈' }, { name: '金', icon: '🥇' },
   ];
 
-  function rankOf(p) {
-    if (!p || !Array.isArray(p.rd)) return 0;
-    return 1 + Math.min(RANK_STEPS, p.rd.length);
+  // ランクは穴埋め（rd）と4択（rc）で別々に数える
+  function daysField(mode) { return mode === 'choice' ? 'rc' : 'rd'; }
+  function modeTries(p, mode) { return mode === 'choice' ? (p.ct || 0) : p.tries - (p.ct || 0); }
+  function modeCorrect(p, mode) { return mode === 'choice' ? (p.cc || 0) : p.correct - (p.cc || 0); }
+
+  function rankOf(p, mode) {
+    const f = daysField(mode);
+    if (!p || !Array.isArray(p[f])) return 0;
+    return 1 + Math.min(RANK_STEPS, p[f].length);
   }
 
-  function rankHint(p) {
-    const r = rankOf(p);
+  function rankHint(p, mode) {
+    const r = rankOf(p, mode);
     if (r === 1) return '次は、正解すると銅';
     if (r === 2) return '次は、別の日に正解すると銀';
     if (r === 3) return '次は、さらに別の日に正解すると金';
     return r === 4 ? 'この問題はコンプリート！' : '';
   }
 
-  function completeStats(questions, prog, state) {
+  function completeStats(questions, prog, state, mode) {
     const counts = [0, 0, 0, 0, 0];
     let weak = 0, answers = 0;
     questions.forEach(q => {
       const p = prog[q.id];
-      counts[rankOf(p)]++;
-      if (p && Array.isArray(p.rd)) {
-        answers += p.tries;
-        if (p.tries >= 2 && p.correct * 2 < p.tries) weak++;
+      counts[rankOf(p, mode)]++;
+      if (p && Array.isArray(p[daysField(mode)])) {
+        const t = modeTries(p, mode), c = modeCorrect(p, mode);
+        answers += t;
+        if (t >= 2 && c * 2 < t) weak++;
       }
     });
     const atLeast = r => counts.slice(r).reduce((a, b) => a + b, 0);
@@ -561,22 +574,30 @@
       steps: [100, 500, 1000], value: s => s.answers },
   ];
 
-  function allBadges(stats) {
+  function allBadges(stats, mode) {
     const list = [];
     BADGE_GROUPS.forEach(g => g.steps.forEach(n => {
-      list.push({ id: g.key + n, icon: g.icon, name: g.name(n), desc: g.desc(n), earned: g.value(stats) >= n });
+      list.push({ id: (mode === 'choice' && g.key !== 'streak' && g.key !== 'stamp' ? 'c-' : '') + g.key + n, icon: g.icon, name: g.name(n), desc: g.desc(n), earned: g.value(stats) >= n });
     }));
-    list.push({ id: 'complete', icon: '👑', name: '全問コンプリート', desc: '10問以上を読み込み、全部が金ランク',
+    list.push({ id: (mode === 'choice' ? 'c-' : '') + 'complete', icon: '👑', name: '全問コンプリート', desc: mode === 'choice' ? '4択に出せる問題が10問以上あり、全部が金ランク' : '10問以上を読み込み、全部が金ランク',
       earned: stats.total >= 10 && stats.counts[4] === stats.total });
     return list;
   }
 
-  function currentStats() {
-    return completeStats(imported, progress, stampState(days, dayKey(Date.now())));
+  // 4択に出せる問題の一覧（記録のたびに作り直さないよう、読み込んだ問題ごとに覚えておく）
+  let choiceListFor = null, choiceListCache = [];
+  function choiceList() {
+    if (choiceListFor !== imported) { choiceListCache = choiceQuestions(imported); choiceListFor = imported; }
+    return choiceListCache;
   }
 
-  function earnedBadges() {
-    return allBadges(currentStats()).filter(b => b.earned);
+  function currentStats(mode) {
+    return completeStats(mode === 'choice' ? choiceList() : imported, progress,
+      stampState(days, dayKey(Date.now())), mode);
+  }
+
+  function earnedBadges(mode) {
+    return allBadges(currentStats(mode), mode).filter(b => b.earned);
   }
 
   // ===== スマホ内への保存（IndexedDB） =====
@@ -749,7 +770,7 @@
         modes.appendChild(b);
       });
       const modeNote = choice.mode === 'choice'
-        ? el('p', 'note', '今4択に出せる問題: ' + choiceQuestions(imported).length + '問（読み込んだ' + imported.length + '問のうち）。' +
+        ? el('p', 'note', '今4択に出せる問題: ' + choiceList().length + '問（読み込んだ' + imported.length + '問のうち）。' +
             'テスト用の出題レベルは、穴埋めだけに効きます。')
         : el('p', 'note', '');
       render(
@@ -869,7 +890,8 @@
     return wrap;
   }
 
-  function showComplete() {
+  function showComplete(modeArg) {
+    const mode = modeArg === 'choice' || modeArg === 'fill' ? modeArg : currentSettings().mode;
     const nodes = [el('h1', '', 'コンプリート')];
     if (!imported.length) {
       nodes.push(
@@ -879,7 +901,18 @@
       render(...nodes);
       return;
     }
-    const stats = currentStats();
+    const tabs = el('div', 'chips');
+    MODES.forEach(m => {
+      const b = button(m.label, 'chip' + (m.id === mode ? ' on' : ''), () => showComplete(m.id));
+      tabs.appendChild(b);
+    });
+    nodes.push(tabs);
+    const stats = currentStats(mode);
+    if (!stats.total) {
+      nodes.push(el('p', 'message', '4択に出せる問題がまだありません。'), button('最初の画面へ', 'wide primary', showHome));
+      render(...nodes);
+      return;
+    }
     const percent = Math.floor(stats.counts[4] * 100 / stats.total);
     const rankCard = el('div', 'card');
     rankCard.append(
@@ -896,11 +929,11 @@
       el('p', 'big', 'ランクのルール'),
       el('p', 'note', '🔍 発見: 1回解く／🥉 銅: 1回正解／🥈 銀: 別の日に計2回正解／🥇 金: 別の日に計3回正解。' +
         '一度上がったランクは下がりません（日付の区切りは午前' + DAY_START_HOUR + '時）。' +
-        '予習モードのレベルとは別に数えます。すべての問題は未出題から始まり、この版を入れた後に解いた分から数えます。' +
+        '穴埋めと4択は、ランクもバッジも別々に数えます（連続日数とスタンプは共通）。予習モードのレベルとは別に数えます。すべての問題は未出題から始まります（穴埋めのランクは、これまでの記録を引き継ぎます）。' +
         '問題を追加すると、全問コンプリートのバッジはいったん外れます（バッジは記録から毎回数えます）。')
     );
     nodes.push(rules);
-    const badges = allBadges(stats);
+    const badges = allBadges(stats, mode);
     const got = badges.filter(b => b.earned).length;
     nodes.push(el('p', 'big', 'バッジ ' + got + ' / ' + badges.length));
     const grid = el('div', 'badges');
@@ -946,7 +979,7 @@
       return;
     }
     nodes.push(
-      el('p', '', '読み込んだ問題: ' + imported.length + '問（4択に出せる問題: ' + choiceQuestions(imported).length + '問）'),
+      el('p', '', '読み込んだ問題: ' + imported.length + '問（4択に出せる問題: ' + choiceList().length + '問）'),
       fileButton('問題ファイルを読み込む', previewImport),
       button('読みの印の一覧（' + flaggedItems().length + '件）', 'wide', () => showFlags()),
       button('バックアップを保存', 'wide', saveBackup),
@@ -1411,19 +1444,29 @@
       const today = dayKey(Date.now());
       // お試し用のダミー問題は、スタンプ・ランク・バッジの数に入れない
       const tracked = imported.length > 0;
-      const beforeBadges = tracked ? new Set(earnedBadges().map(b => b.id)) : null;
-      const beforeRank = rankOf(progress[id]);
-      let rd = Array.isArray(old.rd) ? old.rd : [];
+      const m = current.mode === 'choice' ? 'choice' : 'fill';
+      const df = daysField(m);
+      const beforeBadges = tracked ? new Set(earnedBadges(m).map(b => b.id)) : null;
+      const beforeRank = rankOf(progress[id], m);
+      let rd = Array.isArray(old[df]) ? old[df] : [];
       if (isCorrect && !rd.includes(today) && rd.length < RANK_STEPS) rd = rd.concat(today);
       progress[id] = {
         level: current.mode === 'choice' ? old.level : nextLevel(old.level, isCorrect),
         tries: old.tries + 1,
         correct: old.correct + (isCorrect ? 1 : 0),
         lastAt: Date.now(),
-        rd,
       };
+      // 穴埋めの記録は rd、4択の記録は rc・ct・cc に分けて持つ
+      if (Array.isArray(old.rd)) progress[id].rd = old.rd;
+      if (Array.isArray(old.rc)) progress[id].rc = old.rc;
+      if (old.ct) { progress[id].ct = old.ct; progress[id].cc = old.cc || 0; }
+      progress[id][df] = rd;
+      if (m === 'choice') {
+        progress[id].ct = (old.ct || 0) + 1;
+        progress[id].cc = (old.cc || 0) + (isCorrect ? 1 : 0);
+      }
       if (tracked) {
-        const afterRank = rankOf(progress[id]);
+        const afterRank = rankOf(progress[id], m);
         if (afterRank > beforeRank && afterRank >= 2) {
           stampNews.push(RANKS[afterRank].icon + ' この問題が「' + RANKS[afterRank].name + '」ランクになりました！');
         }
@@ -1435,7 +1478,7 @@
           stampNews.push('💮 今日のスタンプを獲得！');
           if (stampState(days, today).tickets > before.tickets) stampNews.push('お休み券を1枚もらいました！');
         }
-        earnedBadges().filter(b => !beforeBadges.has(b.id)).forEach(b => {
+        earnedBadges(m).filter(b => !beforeBadges.has(b.id)).forEach(b => {
           stampNews.push(b.icon + ' バッジ獲得「' + b.name + '」');
         });
       }
@@ -1461,8 +1504,9 @@
     card.appendChild(el('div', '', '読み: ' + current.item.reading));
     if (current.item.note) card.appendChild(el('div', 'note', '補足: ' + current.item.note));
     if (!testing() && imported.length && progress[current.item.id]) {
-      const r = rankOf(progress[current.item.id]);
-      card.appendChild(el('div', 'note', 'ランク: ' + RANKS[r].icon + RANKS[r].name + '（' + rankHint(progress[current.item.id]) + '）'));
+      const pm = current.mode === 'choice' ? 'choice' : 'fill';
+      const r = rankOf(progress[current.item.id], pm);
+      card.appendChild(el('div', 'note', (pm === 'choice' ? '4択' : '穴埋め') + 'ランク: ' + RANKS[r].icon + RANKS[r].name + '（' + rankHint(progress[current.item.id], pm) + '）'));
     }
     nodes.push(card);
     if (current.mode !== 'choice' && !current.item.id.startsWith('dummy:')) nodes.push(flagButton(current.item));
