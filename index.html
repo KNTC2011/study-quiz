@@ -63,6 +63,10 @@
     .bar { background: #eee; border-radius: 0.4rem; height: 0.9rem; overflow: hidden; margin: 0.15rem 0 0.6rem; }
     .bar span { display: block; height: 100%; background: #f2a922; }
     .row { display: flex; justify-content: space-between; font-size: 0.95rem; }
+    .choices.list { grid-template-columns: 1fr; }
+    .choices.list button { font-size: 1.1rem; padding: 0.9rem; text-align: left; }
+    .choices button.right { background: #dff3df; border-color: #3a8f3a; }
+    .choices button.wrongpick { background: #fde0e0; border-color: #c62828; }
     .badges { display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem; }
     .medal { background: #fff; border: 2px solid #c98a1b; border-radius: 0.6rem; padding: 0.4rem; text-align: center; font-size: 0.9rem; }
     .medal.locked { opacity: 0.4; border-color: #bbb; }
@@ -124,6 +128,10 @@
     { id: 'new', label: '新しい問題から', note: '未出題を登録順に先に出す' },
     { id: 'weak', label: '苦手から', note: 'レベルの低い問題を先に出す' },
     { id: 'random', label: 'ランダム', note: '全部の問題からばらばらに出す' },
+  ];
+  const MODES = [
+    { id: 'fill', label: '穴埋め', note: '答えの読みを1文字ずつ選ぶ' },
+    { id: 'choice', label: '4択', note: '答えを4つから選ぶ（答えの種類がある問題だけ）' },
   ];
   const QUESTION_FILE_TYPE = 'study-quiz-questions';
   const BACKUP_FILE_TYPE = 'study-quiz-backup';
@@ -201,6 +209,94 @@
     }
     const others = shuffle(Array.from(pool).filter(c => c !== correct)).slice(0, 3);
     return shuffle([correct].concat(others));
+  }
+
+  // ===== 4択 =====
+  // 選択肢に出す文字。（）の中は除く（入れ子も）
+  function choiceText(answer) {
+    let text = answer;
+    for (let i = 0; i < 5 && text.includes('（'); i++) {
+      const next = text.replace(/（[^（）]*）/g, '');
+      if (next === text) break;
+      text = next;
+    }
+    return text.trim() || answer.trim();
+  }
+
+  let kindCache = { list: null, map: null };
+
+  function kindMap(questions) {
+    if (kindCache.list !== questions) {
+      const map = new Map();
+      questions.forEach(q => {
+        if (!q.kind) return;
+        if (!map.has(q.kind)) map.set(q.kind, []);
+        map.get(q.kind).push(choiceText(q.answer));
+      });
+      kindCache = { list: questions, map };
+    }
+    return kindCache.map;
+  }
+
+  // 誤答の候補。専用の誤答が先、足りなければ同じ「答えの種類」の他の答えから
+  // 問題文に出ている語、正解と同じ・含み合う語は使わない
+  function choiceParts(q, questions) {
+    const correct = choiceText(q.answer);
+    // 答えが複数のもの、問題文に答えそのものが書いてあるものは、4択にしない
+    if (/[、：]/.test(correct) || (correct.length >= 2 && q.q.includes(correct))) {
+      return { correct, wrong: [], others: [] };
+    }
+    const seen = new Set([correct]);
+    const ok = text => text && !seen.has(text) &&
+      !(text.length >= 2 && q.q.includes(text)) &&
+      !(text.length >= 2 && correct.length >= 2 && (text.includes(correct) || correct.includes(text)));
+    const take = list => {
+      const result = [];
+      list.forEach(raw => {
+        const text = choiceText(raw);
+        if (ok(text)) { seen.add(text); result.push(text); }
+      });
+      return result;
+    };
+    const wrong = take(q.wrong || []);
+    const others = q.kind ? take(kindMap(questions).get(q.kind) || []) : [];
+    return { correct, wrong, others };
+  }
+
+  function choiceSet(q, questions) {
+    const parts = choiceParts(q, questions);
+    if (parts.wrong.length + parts.others.length < 3) return null;
+    // 同じ答えの種類の中でも、正解に形が近い語（語尾・文字の種類・長さ）を優先して選び、
+    // 正解だけ形が違って見える手がかりを減らす。選んだ誤答同士が含み合うものは並べない
+    const score = text => {
+      const c = parts.correct;
+      return (text.slice(-2) === c.slice(-2) ? 2 : text.slice(-1) === c.slice(-1) ? 1 : 0) +
+        (Math.abs(text.length - c.length) <= 2 ? 1 : 0) +
+        (/^[ァ-ヴー・]+$/.test(text) === /^[ァ-ヴー・]+$/.test(c) ? 1 : 0);
+    };
+    const near = shuffle(parts.others).sort((a, b) => score(b) - score(a)).slice(0, 8);
+    const clashes = (list, text) => list.some(p => p.includes(text) || text.includes(p));
+    let picks = [];
+    // 含み合わない3つが取れるまで、何回かやり直す
+    for (let attempt = 0; attempt < 20 && picks.length < 3; attempt++) {
+      picks = [];
+      const order = shuffle(parts.wrong).concat(shuffle(near), shuffle(parts.others));
+      order.forEach(text => {
+        if (picks.length < 3 && !picks.includes(text) && !clashes(picks, text)) picks.push(text);
+      });
+    }
+    // どうしても取れないときは、含み合う語も許す
+    shuffle(parts.wrong.concat(parts.others)).forEach(text => {
+      if (picks.length < 3 && !picks.includes(text)) picks.push(text);
+    });
+    return { correct: parts.correct, choices: shuffle([parts.correct].concat(picks)) };
+  }
+
+  function choiceQuestions(questions) {
+    return questions.filter(q => {
+      const parts = choiceParts(q, questions);
+      return parts.wrong.length + parts.others.length >= 3;
+    });
   }
 
   // ===== 出題の選び方 =====
@@ -334,6 +430,13 @@
       if (Array.isArray(raw.focus)) {
         item.focus = raw.focus.filter(n => Number.isInteger(n) && n >= 0 && n < chars.length);
       }
+      // 4択用: kind は答えの種類、wrong は専用の誤答（どちらも任意）
+      const kind = textOf(raw.kind);
+      if (kind) item.kind = kind;
+      if (Array.isArray(raw.wrong)) {
+        const wrong = raw.wrong.map(textOf).filter(Boolean);
+        if (wrong.length) item.wrong = wrong;
+      }
       ids.add(item.id);
       valid.push(item);
     });
@@ -363,10 +466,20 @@
         at.set(q.id, list.length);
         list.push(q);
         added++;
-      } else if (JSON.stringify(list[at.get(q.id)]) !== JSON.stringify(q)) {
-        list[at.get(q.id)] = q;
-        updated++;
-      } else same++;
+      } else {
+        // 新しいファイルに答えの種類・専用の誤答が無いときは、今の値を引き継ぐ
+        const old = list[at.get(q.id)];
+        const next = {};
+        Object.keys(q).filter(k => k !== 'kind' && k !== 'wrong').forEach(k => { next[k] = q[k]; });
+        const kind = q.kind || old.kind;
+        const wrong = q.wrong || old.wrong;
+        if (kind) next.kind = kind;
+        if (wrong) next.wrong = wrong;
+        if (JSON.stringify(old) !== JSON.stringify(next)) {
+          list[at.get(q.id)] = next;
+          updated++;
+        } else same++;
+      }
     });
     return { list, added, updated, same };
   }
@@ -573,13 +686,16 @@
   let flags = newFlags(); // 読みがおかしい印
   let homeDay = null;  // 最初の画面を表示しているときの日付
   let saveFailed = false;
-  let testLevel = 0;   // 0 = 問題ごと
+  let testLevel = 0;   // 0 = 問題ごと（穴埋めだけに効く）
   let testIndex = 0;   // テスト用レベルのときは、前から順に出す
   let session = null;
   let current = null;
 
   // 読み込んだ問題がないときは、お試し用のダミー問題を使う
   function activeQuestions() { return imported.length ? imported : DUMMY_QUESTIONS; }
+
+  // テスト用レベルの指定中か（4択では使わない）
+  function testing() { return !!testLevel && !(session && session.mode === 'choice'); }
 
   const app = document.getElementById('app');
 
@@ -609,6 +725,7 @@
     return {
       length: LENGTHS.some(l => l.id === saved.length) ? saved.length : 'q10',
       order: ORDERS.some(o => o.id === saved.order) ? saved.order : 'mix',
+      mode: MODES.some(m => m.id === saved.mode) ? saved.mode : 'fill',
     };
   }
 
@@ -625,14 +742,25 @@
         b.appendChild(el('div', 'note', o.note));
         orders.appendChild(b);
       });
+      const modes = el('div');
+      MODES.forEach(m => {
+        const b = button(m.label, 'wide' + (choice.mode === m.id ? ' on' : ''), () => { choice.mode = m.id; draw(); });
+        b.appendChild(el('div', 'note', m.note));
+        modes.appendChild(b);
+      });
+      const modeNote = choice.mode === 'choice'
+        ? el('p', 'note', '今4択に出せる問題: ' + choiceQuestions(imported).length + '問（読み込んだ' + imported.length + '問のうち）。' +
+            'テスト用の出題レベルは、穴埋めだけに効きます。')
+        : el('p', 'note', '');
       render(
         el('h1', '', 'プレイ条件'),
+        el('p', 'big', 'モード'), modes, modeNote,
         el('p', 'big', '長さ'), lengths,
         el('p', 'note', '時間制は、時間が切れても今の問題は最後まで解いて、その問題で終了します。'),
         el('p', 'big', '出題順'), orders,
         button('この条件ではじめる', 'wide primary', async event => {
           event.currentTarget.disabled = true;   // 二度押しで2回始まらないようにする
-          meta = Object.assign({}, meta, { settings: { length: choice.length, order: choice.order } });
+          meta = Object.assign({}, meta, { settings: { length: choice.length, order: choice.order, mode: choice.mode } });
           try { await writeMeta(meta); } catch (e) { /* 次回に引き継がれないだけ */ }
           startSession();
         }),
@@ -645,7 +773,7 @@
   function showHome() {
     session = null;
     current = null;
-    const label = el('label', 'note', 'テスト用: 出題レベル ');
+    const label = el('label', 'note', 'テスト用: 出題レベル（穴埋めのみ） ');
     const select = el('select');
     ['問題ごと', 'レベル1', 'レベル2', 'レベル3', 'レベル4', 'レベル5（文字数も非表示）'].forEach((name, i) => {
       const option = el('option', '', name);
@@ -659,6 +787,7 @@
     const settings = currentSettings();
     const lengthInfo = LENGTHS.find(l => l.id === settings.length);
     const orderInfo = ORDERS.find(o => o.id === settings.order);
+    const modeInfo = MODES.find(m => m.id === settings.mode);
     const nodes = [
       el('h1', '', '勉強クイズ'),
       el('p', '', '答えの読みを、1文字ずつ選んで穴埋めします。'),
@@ -668,13 +797,13 @@
     const today = dayKey(Date.now());
     nodes.push(stampCard(today));
     nodes.push(
-      button('はじめる（' + lengthInfo.label + '）', 'wide primary', startSession),
+      button('はじめる（' + modeInfo.label + '・' + lengthInfo.label + '）', 'wide primary', startSession),
       el('p', 'note', '出題順: ' + orderInfo.label + '（' + orderInfo.note + '）'),
       button('条件を変える', 'wide', showSettings),
       button('カレンダー', 'wide', () => showCalendar()),
       button('コンプリート（ランク・バッジ）', 'wide', showComplete),
       button('データの管理', 'wide', () => showData()),
-      el('p', 'note', '記録はこのスマホの中に保存します。テスト用にレベルを指定している間は、記録しません。'),
+      el('p', 'note', '記録はこのスマホの中に保存します。穴埋めでテスト用にレベルを指定している間は、記録しません。'),
       label
     );
     render(...nodes);
@@ -817,7 +946,7 @@
       return;
     }
     nodes.push(
-      el('p', '', '読み込んだ問題: ' + imported.length + '問'),
+      el('p', '', '読み込んだ問題: ' + imported.length + '問（4択に出せる問題: ' + choiceQuestions(imported).length + '問）'),
       fileButton('問題ファイルを読み込む', previewImport),
       button('読みの印の一覧（' + flaggedItems().length + '件）', 'wide', () => showFlags()),
       button('バックアップを保存', 'wide', saveBackup),
@@ -1104,17 +1233,27 @@
     const length = LENGTHS.find(l => l.id === settings.length);
     session = {
       done: 0, correct: 0, queue: [], used: new Set(), order: settings.order, length,
-      startedAt: Date.now(), testStart: testIndex,
+      startedAt: Date.now(), testStart: testIndex, mode: settings.mode,
     };
+    if (settings.mode === 'choice' && !choiceQuestions(activeQuestions()).length) {
+      session = null;
+      render(
+        el('h1', '', '4択に出せる問題がありません'),
+        el('p', 'message ng', '「答えの種類」が入った新しい版の問題ファイル（4択対応版）を読み込むと、4択で遊べます。'),
+        button('プレイ条件へ', 'wide primary', showSettings),
+        button('最初の画面へ', 'wide', showHome)
+      );
+      return;
+    }
     addBatch(length.count || BATCH_SIZE);
     showQuestion();
   }
 
   // 出す問題を後ろに足す。個数制は最初に全部用意し、時間制・無制限は足りなくなるたびに足す
   function addBatch(size) {
-    const questions = activeQuestions();
+    const questions = session.mode === 'choice' ? choiceQuestions(activeQuestions()) : activeQuestions();
     let batch;
-    if (testLevel) {
+    if (testing()) {
       const n = Math.min(size, questions.length);
       batch = Array.from({ length: n }, (_, i) => questions[(session.testStart + session.queue.length + i) % questions.length]);
     } else {
@@ -1149,6 +1288,13 @@
   function showQuestion() {
     if (session.done >= session.queue.length) addBatch(BATCH_SIZE);
     const item = session.queue[session.done];
+    if (session.mode === 'choice') {
+      const set = choiceSet(item, activeQuestions());
+      if (!set) { session.done++; showQuestion(); return; }
+      current = { item, level: 0, mode: 'choice', set, answered: false, picked: null };
+      drawChoice();
+      return;
+    }
     const level = testLevel || (progress[item.id] ? progress[item.id].level : 1);
     current = {
       item, level,
@@ -1189,7 +1335,7 @@
     const top = el('div', 'top');
     const number = session.done + (current.answered ? 0 : 1);
     const total = session.length.count ? ' / ' + session.queue.length : '';
-    top.appendChild(el('span', '', number + total + '問目 ／ レベル' + current.level));
+    top.appendChild(el('span', '', number + total + '問目 ／ ' + (current.mode === 'choice' ? '4択' : 'レベル' + current.level)));
     if (session.length.seconds) {
       const timer = el('span', 'note', timerText());
       timer.id = 'timer';
@@ -1210,6 +1356,35 @@
     render(header(), el('p', 'question', current.item.q), slotsView(), choices);
   }
 
+  function drawChoice() {
+    const choices = el('div', 'choices list');
+    const shownAt = Date.now();
+    current.set.choices.forEach(text => {
+      choices.appendChild(button(text, '', () => {
+        if (Date.now() - shownAt >= TAP_GUARD_MS) chooseOption(text);
+      }));
+    });
+    render(header(), el('p', 'question', current.item.q), choices);
+  }
+
+  function chooseOption(text) {
+    if (current.answered) return;
+    current.picked = text;
+    finishQuestion(text === current.set.correct, text);
+  }
+
+  // 解答後の4択。正解を緑、選んだ誤答を赤にする
+  function choiceResultView() {
+    const box = el('div', 'choices list');
+    current.set.choices.forEach(text => {
+      const cls = text === current.set.correct ? 'right' : text === current.picked ? 'wrongpick' : '';
+      const b = button(text, cls, () => {});
+      b.disabled = true;
+      box.appendChild(b);
+    });
+    return box;
+  }
+
   function choose(picked) {
     if (current.answered) return;
     const position = current.blanks[current.step];
@@ -1227,7 +1402,7 @@
     session.done++;
     if (isCorrect) session.correct++;
     const stampNews = [];
-    if (testLevel) {
+    if (testing()) {
       testIndex = (testIndex + 1) % activeQuestions().length;
     } else {
       // 1問答えるごとに保存する
@@ -1241,7 +1416,7 @@
       let rd = Array.isArray(old.rd) ? old.rd : [];
       if (isCorrect && !rd.includes(today) && rd.length < RANK_STEPS) rd = rd.concat(today);
       progress[id] = {
-        level: nextLevel(old.level, isCorrect),
+        level: current.mode === 'choice' ? old.level : nextLevel(old.level, isCorrect),
         tries: old.tries + 1,
         correct: old.correct + (isCorrect ? 1 : 0),
         lastAt: Date.now(),
@@ -1273,23 +1448,24 @@
 
     const nodes = [header(), el('p', 'question', current.item.q)];
     nodes.push(el('p', 'result ' + (isCorrect ? 'ok' : 'ng'), isCorrect ? '正解！' : '不正解'));
-    nodes.push(slotsView(wrongAt));
+    nodes.push(current.mode === 'choice' ? choiceResultView() : slotsView(wrongAt));
     stampNews.forEach(text => nodes.push(el('p', 'message ok big', text)));
     if (!isCorrect) {
-      nodes.push(el('p', 'detail ng',
-        '選んだ文字「' + picked + '」→ 正しい文字「' + current.chars[wrongAt] + '」'));
+      nodes.push(el('p', 'detail ng', current.mode === 'choice'
+        ? '選んだ「' + picked + '」→ 正しい答え「' + current.set.correct + '」'
+        : '選んだ文字「' + picked + '」→ 正しい文字「' + current.chars[wrongAt] + '」'));
     }
 
     const card = el('div', 'card');
     card.appendChild(el('div', 'answer', current.item.answer));
     card.appendChild(el('div', '', '読み: ' + current.item.reading));
     if (current.item.note) card.appendChild(el('div', 'note', '補足: ' + current.item.note));
-    if (!testLevel && imported.length && progress[current.item.id]) {
+    if (!testing() && imported.length && progress[current.item.id]) {
       const r = rankOf(progress[current.item.id]);
       card.appendChild(el('div', 'note', 'ランク: ' + RANKS[r].icon + RANKS[r].name + '（' + rankHint(progress[current.item.id]) + '）'));
     }
     nodes.push(card);
-    if (!current.item.id.startsWith('dummy:')) nodes.push(flagButton(current.item));
+    if (current.mode !== 'choice' && !current.item.id.startsWith('dummy:')) nodes.push(flagButton(current.item));
 
     if (current.item.explain) {
       const explain = el('div', 'card');
