@@ -389,8 +389,8 @@
           level: p.level, tries: Number(p.tries) || 0,
           correct, lastAt: Number(p.lastAt) || 0,
         };
-        const cd = cleanCorrectDays(p.cd);
-        if (cd) result[id].cd = cd;
+        const rd = cleanCorrectDays(p.rd);
+        if (rd) result[id].rd = rd;
       }
     });
     return result;
@@ -404,8 +404,8 @@
   ];
 
   function rankOf(p) {
-    if (!p || !Array.isArray(p.cd)) return 0;
-    return 1 + Math.min(RANK_STEPS, p.cd.length);
+    if (!p || !Array.isArray(p.rd)) return 0;
+    return 1 + Math.min(RANK_STEPS, p.rd.length);
   }
 
   function rankHint(p) {
@@ -422,7 +422,7 @@
     questions.forEach(q => {
       const p = prog[q.id];
       counts[rankOf(p)]++;
-      if (p && Array.isArray(p.cd)) {
+      if (p && Array.isArray(p.rd)) {
         answers += p.tries;
         if (p.tries >= 2 && p.correct * 2 < p.tries) weak++;
       }
@@ -1238,14 +1238,14 @@
       const tracked = imported.length > 0;
       const beforeBadges = tracked ? new Set(earnedBadges().map(b => b.id)) : null;
       const beforeRank = rankOf(progress[id]);
-      let cd = Array.isArray(old.cd) ? old.cd : [];
-      if (isCorrect && !cd.includes(today) && cd.length < RANK_STEPS) cd = cd.concat(today);
+      let rd = Array.isArray(old.rd) ? old.rd : [];
+      if (isCorrect && !rd.includes(today) && rd.length < RANK_STEPS) rd = rd.concat(today);
       progress[id] = {
         level: nextLevel(old.level, isCorrect),
         tries: old.tries + 1,
         correct: old.correct + (isCorrect ? 1 : 0),
         lastAt: Date.now(),
-        cd,
+        rd,
       };
       if (tracked) {
         const afterRank = rankOf(progress[id]);
