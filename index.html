@@ -60,6 +60,13 @@
     button .note { color: inherit; }
     input[type=file] { display: none; }
     ul { padding-left: 1.2rem; }
+    .bar { background: #eee; border-radius: 0.4rem; height: 0.9rem; overflow: hidden; margin: 0.15rem 0 0.6rem; }
+    .bar span { display: block; height: 100%; background: #f2a922; }
+    .row { display: flex; justify-content: space-between; font-size: 0.95rem; }
+    .badges { display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem; }
+    .medal { background: #fff; border: 2px solid #c98a1b; border-radius: 0.6rem; padding: 0.4rem; text-align: center; font-size: 0.9rem; }
+    .medal.locked { opacity: 0.4; border-color: #bbb; }
+    .medal .icon { font-size: 1.6rem; line-height: 1.3; }
   </style>
 </head>
 <body>
@@ -128,6 +135,8 @@
   const STAMPS_PER_TICKET = 7;  // 途切れずに集めたスタンプがこの数になるごとにお休み券
   const MAX_TICKETS = 2;
   const DAY_START_HOUR = 4;     // 午前4時より前は前の日
+  const RANK_STEPS = 3;         // 別の日に正解した回数がこの数で金
+  const OLD_DAY = 'old';        // 日付が分からない昔の正解（コンプリート要素より前の記録）
 
   // 選択肢に使う文字。空欄と同じ種類から選ぶ
   const POOLS = [
@@ -242,13 +251,14 @@
   function stampState(days, today) {
     const stamps = new Set(Object.keys(days).filter(k => days[k] >= STAMP_GOAL));
     const rest = new Set();
-    let streak = 0, tickets = 0, run = 0;
+    let streak = 0, tickets = 0, run = 0, best = 0;
     const keys = Array.from(stamps).sort();
     if (keys.length) {
       const last = keys[keys.length - 1] > today ? keys[keys.length - 1] : today;
       for (let k = keys[0]; k <= last; k = nextKey(k)) {
         if (stamps.has(k)) {
           streak++;
+          if (streak > best) best = streak;
           run++;
           if (run % STAMPS_PER_TICKET === 0 && tickets < MAX_TICKETS) tickets++;
         } else if (k < today && streak > 0) {
@@ -264,7 +274,7 @@
       }
     }
     return {
-      stamps, rest, streak, tickets, total: stamps.size,
+      stamps, rest, streak, best, tickets, total: stamps.size,
       todayCount: days[today] || 0,
       untilTicket: STAMPS_PER_TICKET - (run % STAMPS_PER_TICKET),
     };
@@ -362,18 +372,104 @@
     return { list, added, updated, same };
   }
 
+  // 正解した日の一覧（最大 RANK_STEPS 個）。コンプリート要素より前の記録は、
+  // 1回でも正解していれば「日付が分からない1日分」として引き継ぐ
+  function cleanCorrectDays(raw, correct) {
+    let list = [];
+    if (Array.isArray(raw)) {
+      list = raw.filter(k => k === OLD_DAY || (typeof k === 'string' && isValidDay(k, 1)));
+    } else if (correct >= 1) {
+      list = [OLD_DAY];
+    }
+    list = Array.from(new Set(list)).sort((a, b) =>
+      (a === OLD_DAY ? -1 : 0) - (b === OLD_DAY ? -1 : 0) || (a < b ? -1 : a > b ? 1 : 0));
+    return list.slice(0, RANK_STEPS);
+  }
+
   function cleanProgress(raw) {
     const result = {};
     Object.keys(raw || {}).forEach(id => {
       const p = raw[id];
       if (p && Number.isInteger(p.level) && p.level >= 1 && p.level <= MAX_LEVEL) {
+        const correct = Number(p.correct) || 0;
         result[id] = {
           level: p.level, tries: Number(p.tries) || 0,
-          correct: Number(p.correct) || 0, lastAt: Number(p.lastAt) || 0,
+          correct, lastAt: Number(p.lastAt) || 0,
+          cd: cleanCorrectDays(p.cd, correct),
         };
       }
     });
     return result;
+  }
+
+  // ===== ランク・達成率・バッジ =====
+  // ランクは、別の日に正解した回数で決まり、下がらない。バッジは記録から毎回計算する
+  const RANKS = [
+    { name: '未出題', icon: '・' }, { name: '発見', icon: '🔍' },
+    { name: '銅', icon: '🥉' }, { name: '銀', icon: '🥈' }, { name: '金', icon: '🥇' },
+  ];
+
+  function rankOf(p) {
+    if (!p) return 0;
+    return 1 + Math.min(RANK_STEPS, (p.cd || []).length);
+  }
+
+  function rankHint(p) {
+    const r = rankOf(p);
+    if (r === 1) return '次は、正解すると銅';
+    if (r === 2) return '次は、別の日に正解すると銀';
+    if (r === 3) return '次は、さらに別の日に正解すると金';
+    return r === 4 ? 'この問題はコンプリート！' : '';
+  }
+
+  function completeStats(questions, prog, state) {
+    const counts = [0, 0, 0, 0, 0];
+    let weak = 0, answers = 0;
+    questions.forEach(q => {
+      const p = prog[q.id];
+      counts[rankOf(p)]++;
+      if (p) {
+        answers += p.tries;
+        if (p.tries >= 2 && p.correct * 2 < p.tries) weak++;
+      }
+    });
+    const atLeast = r => counts.slice(r).reduce((a, b) => a + b, 0);
+    return { total: questions.length, counts, atLeast, weak, answers, best: state.best, stampTotal: state.total };
+  }
+
+  const BADGE_GROUPS = [
+    { key: 'found', icon: '🔍', name: n => '発見' + n + '問', desc: n => n + '問を、1回以上解く',
+      steps: [10, 50, 100, 300], value: s => s.atLeast(1) },
+    { key: 'bronze', icon: '🥉', name: n => '銅' + n + '問', desc: n => '銅ランク以上の問題が' + n + '問',
+      steps: [10, 50, 100], value: s => s.atLeast(2) },
+    { key: 'silver', icon: '🥈', name: n => '銀' + n + '問', desc: n => '銀ランク以上の問題が' + n + '問',
+      steps: [10, 50, 100], value: s => s.atLeast(3) },
+    { key: 'gold', icon: '🥇', name: n => '金' + n + '問', desc: n => '金ランクの問題が' + n + '問',
+      steps: [1, 10, 50, 100], value: s => s.counts[4] },
+    { key: 'streak', icon: '🔥', name: n => '連続' + n + '日', desc: n => 'スタンプの連続日数が' + n + '日',
+      steps: [3, 7, 14, 30], value: s => s.best },
+    { key: 'stamp', icon: '💮', name: n => 'スタンプ' + n + '日', desc: n => 'スタンプを取った日が通算' + n + '日',
+      steps: [10, 30, 100], value: s => s.stampTotal },
+    { key: 'answers', icon: '✏️', name: n => n + '回解答', desc: n => '通算' + n + '回、問題に答える',
+      steps: [100, 500, 1000], value: s => s.answers },
+  ];
+
+  function allBadges(stats) {
+    const list = [];
+    BADGE_GROUPS.forEach(g => g.steps.forEach(n => {
+      list.push({ id: g.key + n, icon: g.icon, name: g.name(n), desc: g.desc(n), earned: g.value(stats) >= n });
+    }));
+    list.push({ id: 'complete', icon: '👑', name: '全問コンプリート', desc: '10問以上を読み込み、全部が金ランク',
+      earned: stats.total >= 10 && stats.counts[4] === stats.total });
+    return list;
+  }
+
+  function currentStats() {
+    return completeStats(imported, progress, stampState(days, dayKey(Date.now())));
+  }
+
+  function earnedBadges() {
+    return allBadges(currentStats()).filter(b => b.earned);
   }
 
   // ===== スマホ内への保存（IndexedDB） =====
@@ -582,6 +678,7 @@
       el('p', 'note', '出題順: ' + orderInfo.label + '（' + orderInfo.note + '）'),
       button('条件を変える', 'wide', showSettings),
       button('カレンダー', 'wide', () => showCalendar()),
+      button('コンプリート（ランク・バッジ）', 'wide', showComplete),
       button('データの管理', 'wide', () => showData()),
       el('p', 'note', '記録はこのスマホの中に保存します。テスト用にレベルを指定している間は、記録しません。'),
       label
@@ -635,6 +732,62 @@
       el('p', 'note', '1日の区切りは午前' + DAY_START_HOUR + '時です。'),
       button('最初の画面へ', 'wide primary', showHome)
     );
+  }
+
+  function barRow(label, count, total) {
+    const wrap = el('div');
+    const row = el('div', 'row');
+    row.append(el('span', '', label), el('span', '', count + ' / ' + total + '問'));
+    const bar = el('div', 'bar');
+    const fill = el('span');
+    fill.style.width = (total ? Math.floor(count * 100 / total) : 0) + '%';
+    bar.appendChild(fill);
+    wrap.append(row, bar);
+    return wrap;
+  }
+
+  function showComplete() {
+    const nodes = [el('h1', '', 'コンプリート')];
+    if (!imported.length) {
+      nodes.push(
+        el('p', 'message', '問題ファイルを読み込むと、ランクと達成率が記録されます。お試し用のダミー問題は数えません。'),
+        button('最初の画面へ', 'wide primary', showHome)
+      );
+      render(...nodes);
+      return;
+    }
+    const stats = currentStats();
+    const percent = Math.floor(stats.counts[4] * 100 / stats.total);
+    const rankCard = el('div', 'card');
+    rankCard.append(
+      el('p', 'big', '🥇 金ランク ' + stats.counts[4] + ' / ' + stats.total + '問（' + percent + '%）'),
+      barRow('🥇 金', stats.counts[4], stats.total),
+      barRow('🥈 銀以上', stats.atLeast(3), stats.total),
+      barRow('🥉 銅以上', stats.atLeast(2), stats.total),
+      barRow('🔍 発見', stats.atLeast(1), stats.total),
+      el('p', 'note', '未出題 ' + stats.counts[0] + '問／苦手 ' + stats.weak + '問（2回以上解いて、正解が半分未満）')
+    );
+    nodes.push(rankCard);
+    const rules = el('div', 'card');
+    rules.append(
+      el('p', 'big', 'ランクのルール'),
+      el('p', 'note', '🔍 発見: 1回解く／🥉 銅: 1回正解／🥈 銀: 別の日に計2回正解／🥇 金: 別の日に計3回正解。' +
+        '一度上がったランクは下がりません（日付の区切りは午前' + DAY_START_HOUR + '時）。' +
+        '予習モードのレベルとは別に数えます。このバージョンより前に正解していた問題は、銅から始まります。' +
+        '問題を追加すると、全問コンプリートのバッジはいったん外れます（バッジは記録から毎回数えます）。')
+    );
+    nodes.push(rules);
+    const badges = allBadges(stats);
+    const got = badges.filter(b => b.earned).length;
+    nodes.push(el('p', 'big', 'バッジ ' + got + ' / ' + badges.length));
+    const grid = el('div', 'badges');
+    badges.forEach(b => {
+      const m = el('div', 'medal' + (b.earned ? '' : ' locked'));
+      m.append(el('div', 'icon', b.icon), el('div', '', b.name), el('div', 'note', b.desc));
+      grid.appendChild(m);
+    });
+    nodes.push(grid, button('最初の画面へ', 'wide primary', showHome));
+    render(...nodes);
   }
 
   function fileButton(text, onText) {
@@ -1085,22 +1238,37 @@
     } else {
       // 1問答えるごとに保存する
       const id = current.item.id;
-      const old = progress[id] || { level: 1, tries: 0, correct: 0 };
+      const old = progress[id] || { level: 1, tries: 0, correct: 0, cd: [] };
+      const today = dayKey(Date.now());
+      // お試し用のダミー問題は、スタンプ・ランク・バッジの数に入れない
+      const tracked = imported.length > 0;
+      const beforeBadges = tracked ? new Set(earnedBadges().map(b => b.id)) : null;
+      const beforeRank = rankOf(progress[id]);
+      let cd = old.cd || [];
+      if (isCorrect && !cd.includes(today) && cd.length < RANK_STEPS) cd = cd.concat(today);
       progress[id] = {
         level: nextLevel(old.level, isCorrect),
         tries: old.tries + 1,
         correct: old.correct + (isCorrect ? 1 : 0),
         lastAt: Date.now(),
+        cd,
       };
-      // お試し用のダミー問題は、スタンプの数に入れない
-      if (imported.length) {
-        const today = dayKey(Date.now());
+      if (tracked) {
+        const afterRank = rankOf(progress[id]);
+        if (afterRank > beforeRank && afterRank >= 2) {
+          stampNews.push(RANKS[afterRank].icon + ' この問題が「' + RANKS[afterRank].name + '」ランクになりました！');
+        }
+      }
+      if (tracked) {
         const before = stampState(days, today);
         days[today] = (days[today] || 0) + 1;
         if (days[today] === STAMP_GOAL) {
           stampNews.push('💮 今日のスタンプを獲得！');
           if (stampState(days, today).tickets > before.tickets) stampNews.push('お休み券を1枚もらいました！');
         }
+        earnedBadges().filter(b => !beforeBadges.has(b.id)).forEach(b => {
+          stampNews.push(b.icon + ' バッジ獲得「' + b.name + '」');
+        });
       }
       write({ progress, days }).then(() => { saveFailed = false; }, error => {
         if (error.conflict) { showConflict(); return; }
@@ -1122,6 +1290,10 @@
     card.appendChild(el('div', 'answer', current.item.answer));
     card.appendChild(el('div', '', '読み: ' + current.item.reading));
     if (current.item.note) card.appendChild(el('div', 'note', '補足: ' + current.item.note));
+    if (!testLevel && imported.length && progress[current.item.id]) {
+      const r = rankOf(progress[current.item.id]);
+      card.appendChild(el('div', 'note', 'ランク: ' + RANKS[r].icon + RANKS[r].name + '（' + rankHint(progress[current.item.id]) + '）'));
+    }
     nodes.push(card);
     if (!current.item.id.startsWith('dummy:')) nodes.push(flagButton(current.item));
 
