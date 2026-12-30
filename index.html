@@ -123,11 +123,14 @@
     { id: 't5', label: '5分', seconds: 300 },
     { id: 'free', label: '無制限' },
   ];
+  // theme: true はテーマを選んだときだけ出す出題順
   const ORDERS = [
+    { id: 'seq', label: '順番通り', note: '番号順に一巡する。途中でやめても続きから', theme: true },
     { id: 'mix', label: 'おまかせ', note: '新しい問題と解いた問題を半々' },
     { id: 'new', label: '新しい問題から', note: '未出題を登録順に先に出す' },
     { id: 'weak', label: '苦手から', note: 'レベルの低い問題を先に出す' },
     { id: 'random', label: 'ランダム', note: '全部の問題からばらばらに出す' },
+    { id: 'review', label: '苦手の復習', note: '直近で間違えた問題だけを出す', theme: true },
   ];
   const MODES = [
     { id: 'fill', label: '穴埋め', note: '答えの読みを1文字ずつ選ぶ' },
@@ -260,6 +263,9 @@
     };
     const wrong = take(q.wrong || []);
     const others = q.kind ? take(kindMap(questions).get(q.kind) || []) : [];
+    if (q.theme && wrong.length + others.length < 3) {
+      others.push(...take(themeQuestions(questions, q.theme).map(x => x.answer)));
+    }
     return { correct, wrong, others };
   }
 
@@ -297,6 +303,34 @@
       const parts = choiceParts(q, questions);
       return parts.wrong.length + parts.others.length >= 3;
     });
+  }
+
+  // ===== テーマ =====
+  // テーマのランダムは一巡なので、説明を変える
+  function orderNote(o, theme) {
+    return o.id === 'random' && theme ? 'ばらばらの順で一巡する。途中でやめても続きから' : o.note;
+  }
+
+  function themeNames(questions) {
+    return Array.from(new Set(questions.map(q => q.theme).filter(Boolean)));
+  }
+
+  // テーマの問題を番号順に（番号がないものは登録順のまま後ろ）
+  function themeQuestions(questions, theme) {
+    const num = q => (q.order === undefined ? Number.MAX_SAFE_INTEGER : q.order);
+    return questions.filter(q => q.theme === theme).sort((a, b) => num(a) - num(b));
+  }
+
+  // 直近で間違えた印。穴埋めは miss、4択は cmiss
+  function missField(mode) { return mode === 'choice' ? 'cmiss' : 'miss'; }
+
+  // 一巡の残りから size 問。done: この一巡で解いた問題のID
+  function lapQuestions(questions, done, size, order) {
+    const solved = new Set(done);
+    let rest = questions.filter(q => !solved.has(q.id));
+    if (!rest.length) rest = questions;
+    if (order === 'random') rest = shuffle(rest);
+    return rest.slice(0, size);
   }
 
   // ===== 出題の選び方 =====
@@ -437,6 +471,10 @@
         const wrong = raw.wrong.map(textOf).filter(Boolean);
         if (wrong.length) item.wrong = wrong;
       }
+      // テーマ機能用: theme はテーマ名、order はテーマ内の番号（どちらも任意）
+      const theme = textOf(raw.theme);
+      if (theme) item.theme = theme;
+      if (Number.isFinite(raw.order)) item.order = raw.order;
       ids.add(item.id);
       valid.push(item);
     });
@@ -470,11 +508,15 @@
         // 新しいファイルに答えの種類・専用の誤答が無いときは、今の値を引き継ぐ
         const old = list[at.get(q.id)];
         const next = {};
-        Object.keys(q).filter(k => k !== 'kind' && k !== 'wrong').forEach(k => { next[k] = q[k]; });
+        Object.keys(q).filter(k => !['kind', 'wrong', 'theme', 'order'].includes(k)).forEach(k => { next[k] = q[k]; });
         const kind = q.kind || old.kind;
         const wrong = q.wrong || old.wrong;
         if (kind) next.kind = kind;
         if (wrong) next.wrong = wrong;
+        const theme = q.theme || old.theme;
+        const order = q.order !== undefined ? q.order : old.order;
+        if (theme) next.theme = theme;
+        if (order !== undefined) next.order = order;
         if (JSON.stringify(old) !== JSON.stringify(next)) {
           list[at.get(q.id)] = next;
           updated++;
@@ -504,6 +546,8 @@
         };
         const rd = cleanCorrectDays(p.rd);
         if (rd) result[id].rd = rd;
+        if (p.miss === true) result[id].miss = true;
+        if (p.cmiss === true) result[id].cmiss = true;
         const rc = cleanCorrectDays(p.rc);
         if (rc) result[id].rc = rc;
         // 4択で答えた回数と正解数（tries・correct の内数）
@@ -666,11 +710,18 @@
   }
 
   // バックアップの日時だけを書く（更新番号は変えない）
-  function writeMeta(value) {
+  // 別の画面が保存した内容を消さないように、保存済みの meta に、変えた項目だけを重ねる
+  function writeMeta(patch) {
     return new Promise((resolve, reject) => {
       const tx = db.transaction('data', 'readwrite');
-      tx.objectStore('data').put(value, 'meta');
-      tx.oncomplete = () => resolve();
+      const store = tx.objectStore('data');
+      let next;
+      const request = store.get('meta');
+      request.onsuccess = () => {
+        next = Object.assign({}, request.result, patch);
+        store.put(next, 'meta');
+      };
+      tx.oncomplete = () => { meta = next; resolve(); };
       tx.onabort = () => reject(tx.error);
     });
   }
@@ -743,9 +794,11 @@
   // 保存された条件。壊れていたら初期値（10問・おまかせ）
   function currentSettings() {
     const saved = (meta && meta.settings) || {};
+    const theme = themeNames(imported).includes(saved.theme) ? saved.theme : '';
     return {
+      theme,
       length: LENGTHS.some(l => l.id === saved.length) ? saved.length : 'q10',
-      order: ORDERS.some(o => o.id === saved.order) ? saved.order : 'mix',
+      order: ORDERS.some(o => o.id === saved.order && (theme || !o.theme)) ? saved.order : 'mix',
       mode: MODES.some(m => m.id === saved.mode) ? saved.mode : 'fill',
     };
   }
@@ -757,10 +810,23 @@
       LENGTHS.forEach(l => {
         lengths.appendChild(button(l.label, choice.length === l.id ? 'on' : '', () => { choice.length = l.id; draw(); }));
       });
+      const names = themeNames(imported);
+      const themes = el('div', 'chips');
+      [''].concat(names).forEach(name => {
+        const count = name ? themeQuestions(imported, name).length : 0;
+        themes.appendChild(button(name ? name + '（' + count + '問）' : 'すべて', choice.theme === name ? 'on' : '', () => {
+          if (choice.theme === name) return;
+          // テーマを選んだら順番通り、外したらテーマ専用の出題順はおまかせに戻す
+          if (name && !choice.theme) choice.order = 'seq';
+          if (!name && ORDERS.find(o => o.id === choice.order).theme) choice.order = 'mix';
+          choice.theme = name;
+          draw();
+        }));
+      });
       const orders = el('div');
-      ORDERS.forEach(o => {
+      ORDERS.filter(o => choice.theme || !o.theme).forEach(o => {
         const b = button(o.label, 'wide' + (choice.order === o.id ? ' on' : ''), () => { choice.order = o.id; draw(); });
-        b.appendChild(el('div', 'note', o.note));
+        b.appendChild(el('div', 'note', orderNote(o, choice.theme)));
         orders.appendChild(b);
       });
       const modes = el('div');
@@ -770,19 +836,22 @@
         modes.appendChild(b);
       });
       const modeNote = choice.mode === 'choice'
-        ? el('p', 'note', '今4択に出せる問題: ' + choiceList().length + '問（読み込んだ' + imported.length + '問のうち）。' +
+        ? el('p', 'note', '今4択に出せる問題: ' + choiceList().filter(q => !choice.theme || q.theme === choice.theme).length +
+            '問（' + (choice.theme ? 'テーマの' + themeQuestions(imported, choice.theme).length : '読み込んだ' + imported.length) + '問のうち）。' +
             'テスト用の出題レベルは、穴埋めだけに効きます。')
         : el('p', 'note', '');
       render(
         el('h1', '', 'プレイ条件'),
+        names.length ? el('p', 'big', 'テーマ') : el('p', 'note', ''), themes.childElementCount > 1 ? themes : el('div'),
         el('p', 'big', 'モード'), modes, modeNote,
         el('p', 'big', '長さ'), lengths,
         el('p', 'note', '時間制は、時間が切れても今の問題は最後まで解いて、その問題で終了します。'),
         el('p', 'big', '出題順'), orders,
         button('この条件ではじめる', 'wide primary', async event => {
           event.currentTarget.disabled = true;   // 二度押しで2回始まらないようにする
-          meta = Object.assign({}, meta, { settings: { length: choice.length, order: choice.order, mode: choice.mode } });
-          try { await writeMeta(meta); } catch (e) { /* 次回に引き継がれないだけ */ }
+          const settings = { theme: choice.theme, length: choice.length, order: choice.order, mode: choice.mode };
+          meta = Object.assign({}, meta, { settings });
+          try { await writeMeta({ settings }); } catch (e) { /* 次回に引き継がれないだけ */ }
           startSession();
         }),
         button('戻る', 'wide', showHome)
@@ -818,8 +887,9 @@
     const today = dayKey(Date.now());
     nodes.push(stampCard(today));
     nodes.push(
-      button('はじめる（' + modeInfo.label + '・' + lengthInfo.label + '）', 'wide primary', startSession),
-      el('p', 'note', '出題順: ' + orderInfo.label + '（' + orderInfo.note + '）'),
+      button('はじめる（' + (settings.theme ? settings.theme + '・' : '') + modeInfo.label + '・' + lengthInfo.label + '）',
+        'wide primary', startSession),
+      el('p', 'note', '出題順: ' + orderInfo.label + '（' + orderNote(orderInfo, settings.theme) + '）'),
       button('条件を変える', 'wide', showSettings),
       button('カレンダー', 'wide', () => showCalendar()),
       button('コンプリート（ランク・バッジ）', 'wide', showComplete),
@@ -924,6 +994,23 @@
       el('p', 'note', '未出題 ' + stats.counts[0] + '問／苦手 ' + stats.weak + '問（2回以上解いて、正解が半分未満）')
     );
     nodes.push(rankCard);
+    const names = themeNames(imported);
+    if (names.length) {
+      nodes.push(el('p', 'big', 'テーマ別'));
+      const list = mode === 'choice' ? choiceList() : imported;
+      names.forEach(name => {
+        const t = completeStats(themeQuestions(list, name), progress, stampState(days, dayKey(Date.now())), mode);
+        if (!t.total) return;
+        const card = el('div', 'card');
+        card.append(
+          el('p', 'big', (t.counts[4] === t.total ? '👑 ' : '') + name),
+          barRow('🥇 金', t.counts[4], t.total),
+          barRow('🥈 銀以上', t.atLeast(3), t.total),
+          barRow('🥉 銅以上', t.atLeast(2), t.total)
+        );
+        nodes.push(card);
+      });
+    }
     const rules = el('div', 'card');
     rules.append(
       el('p', 'big', 'ランクのルール'),
@@ -1177,7 +1264,7 @@
     link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 60000);
     meta = Object.assign({}, meta, { lastBackupAt: now });
-    try { await writeMeta(meta); } catch (e) { /* 日時が残らないだけ */ }
+    try { await writeMeta({ lastBackupAt: now }); } catch (e) { /* 日時が残らないだけ */ }
     showData('バックアップを作りました。ダウンロードのフォルダに保存されたか確認してください。');
   }
 
@@ -1236,7 +1323,9 @@
         if (!hasFlags && nowReading.get(id) !== backupReading.get(id)) return;
         restoredFlags[id] = sourceFlags[id];
       });
-      await write({ questions: checked.valid, progress: restored, days: restoredDays, flags: restoredFlags });
+      const restoredMeta = Object.assign({}, meta, { laps: {} });
+      await write({ questions: checked.valid, progress: restored, days: restoredDays, flags: restoredFlags, meta: restoredMeta });
+      meta = restoredMeta;
       days = restoredDays;
       flags = restoredFlags;
       imported = checked.valid;
@@ -1251,7 +1340,9 @@
       el('p', '', '問題' + imported.length + '問と、記録' + Object.keys(progress).length + '件、スタンプ' + stampState(days, dayKey(Date.now())).total + '日分、読みの印' + flagCount() + '件を消します。'),
       el('p', 'message ng', '消すと元に戻せません。必要なら、先にバックアップを保存してください。'),
     ], 'すべて消す', 'danger', async () => {
-      await write({ questions: [], progress: {}, days: {}, flags: {} });
+      const cleared = Object.assign({}, meta, { laps: {} });
+      await write({ questions: [], progress: {}, days: {}, flags: {}, meta: cleared });
+      meta = cleared;
       days = {};
       flags = newFlags();
       imported = [];
@@ -1266,29 +1357,58 @@
     const length = LENGTHS.find(l => l.id === settings.length);
     session = {
       done: 0, correct: 0, queue: [], used: new Set(), order: settings.order, length,
-      startedAt: Date.now(), testStart: testIndex, mode: settings.mode,
+      startedAt: Date.now(), testStart: testIndex, mode: settings.mode, theme: settings.theme, lapKey: '',
     };
-    if (settings.mode === 'choice' && !choiceQuestions(activeQuestions()).length) {
+    if (session.theme && (session.order === 'seq' || session.order === 'random')) {
+      session.lapKey = JSON.stringify([session.theme, session.mode, session.order]);
+    }
+    if (settings.mode === 'choice' && !sessionPool().length) {
+      const poolTheme = session.theme;
       session = null;
       render(
         el('h1', '', '4択に出せる問題がありません'),
-        el('p', 'message ng', '「答えの種類」が入った新しい版の問題ファイル（4択対応版）を読み込むと、4択で遊べます。'),
+        el('p', 'message ng', poolTheme
+          ? 'このテーマは、4択の選択肢がそろいません。穴埋めを選んでください。'
+          : '「答えの種類」が入った新しい版の問題ファイル（4択対応版）を読み込むと、4択で遊べます。'),
         button('プレイ条件へ', 'wide primary', showSettings),
         button('最初の画面へ', 'wide', showHome)
       );
       return;
     }
     addBatch(length.count || BATCH_SIZE);
+    if (!session.queue.length) {
+      session = null;
+      render(
+        el('h1', '', '復習する問題はありません'),
+        el('p', '', '間違えた問題が出たら、ここで復習できます。'),
+        button('プレイ条件へ', 'wide primary', showSettings),
+        button('最初の画面へ', 'wide', showHome)
+      );
+      return;
+    }
     showQuestion();
+  }
+
+  // このプレイで出せる問題（テーマと、4択なら4択にできるもの）
+  function sessionPool() {
+    const questions = session.mode === 'choice' ? choiceQuestions(activeQuestions()) : activeQuestions();
+    return session.theme ? themeQuestions(questions, session.theme) : questions;
   }
 
   // 出す問題を後ろに足す。個数制は最初に全部用意し、時間制・無制限は足りなくなるたびに足す
   function addBatch(size) {
-    const questions = session.mode === 'choice' ? choiceQuestions(activeQuestions()) : activeQuestions();
+    const questions = sessionPool();
     let batch;
-    if (testing()) {
+    if (session.order === 'review') {
+      // テスト用レベル中でも、苦手の復習は苦手だけを出す
+      const missed = shuffle(questions.filter(q => progress[q.id] && progress[q.id][missField(session.mode)]));
+      const rest = missed.filter(q => !session.used.has(q.id));
+      batch = (rest.length ? rest : missed).slice(0, size);
+    } else if (testing()) {
       const n = Math.min(size, questions.length);
       batch = Array.from({ length: n }, (_, i) => questions[(session.testStart + session.queue.length + i) % questions.length]);
+    } else if (session.lapKey) {
+      batch = lapQuestions(questions, (meta.laps || {})[session.lapKey] || [], size, session.order);
     } else {
       batch = chooseQuestions(questions, progress, size, session.order, session.used);
     }
@@ -1321,6 +1441,7 @@
   function showQuestion() {
     if (session.done >= session.queue.length) addBatch(BATCH_SIZE);
     const item = session.queue[session.done];
+    if (!item) { showSummary(); return; }
     if (session.mode === 'choice') {
       const set = choiceSet(item, activeQuestions());
       if (!set) { session.done++; showQuestion(); return; }
@@ -1461,6 +1582,16 @@
       if (Array.isArray(old.rc)) progress[id].rc = old.rc;
       if (old.ct) { progress[id].ct = old.ct; progress[id].cc = old.cc || 0; }
       progress[id][df] = rd;
+      if (old.miss) progress[id].miss = true;
+      if (old.cmiss) progress[id].cmiss = true;
+      if (isCorrect) delete progress[id][missField(m)];
+      else progress[id][missField(m)] = true;
+      if (session.lapKey) {
+        const done = new Set((meta.laps || {})[session.lapKey] || []).add(id);
+        const finished = sessionPool().every(q => done.has(q.id));
+        if (finished) stampNews.push('🎉 「' + session.theme + '」を一巡しました！');
+        meta = Object.assign({}, meta, { laps: Object.assign({}, meta.laps, { [session.lapKey]: finished ? [] : Array.from(done) }) });
+      }
       if (m === 'choice') {
         progress[id].ct = (old.ct || 0) + 1;
         progress[id].cc = (old.cc || 0) + (isCorrect ? 1 : 0);
@@ -1482,7 +1613,7 @@
           stampNews.push(b.icon + ' バッジ獲得「' + b.name + '」');
         });
       }
-      write({ progress, days }).then(() => { saveFailed = false; }, error => {
+      write(session.lapKey ? { progress, days, meta } : { progress, days }).then(() => { saveFailed = false; }, error => {
         if (error.conflict) { showConflict(); return; }
         saveFailed = true;
         app.prepend(el('p', 'message ng', '記録を保存できませんでした。'));
