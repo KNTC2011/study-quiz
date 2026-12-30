@@ -121,6 +121,8 @@
     { id: 't1', label: '1分', seconds: 60 },
     { id: 't3', label: '3分', seconds: 180 },
     { id: 't5', label: '5分', seconds: 300 },
+    // テーマを選んだときだけ出す。問題数は始めるときに決まる（一巡の途中なら残り全部）
+    { id: 'lap', label: 'テーマを1周', theme: true },
     { id: 'free', label: '無制限' },
   ];
   // theme: true はテーマを選んだときだけ出す出題順
@@ -797,7 +799,7 @@
     const theme = themeNames(imported).includes(saved.theme) ? saved.theme : '';
     return {
       theme,
-      length: LENGTHS.some(l => l.id === saved.length) ? saved.length : 'q10',
+      length: LENGTHS.some(l => l.id === saved.length && (theme || !l.theme)) ? saved.length : 'q10',
       order: ORDERS.some(o => o.id === saved.order && (theme || !o.theme)) ? saved.order : 'mix',
       mode: MODES.some(m => m.id === saved.mode) ? saved.mode : 'fill',
     };
@@ -807,18 +809,19 @@
     const choice = currentSettings();
     const draw = () => {
       const lengths = el('div', 'chips');
-      LENGTHS.forEach(l => {
+      LENGTHS.filter(l => choice.theme || !l.theme).forEach(l => {
         lengths.appendChild(button(l.label, choice.length === l.id ? 'on' : '', () => { choice.length = l.id; draw(); }));
       });
       const names = themeNames(imported);
-      const themes = el('div', 'chips');
+      const themes = el('div');
       [''].concat(names).forEach(name => {
         const count = name ? themeQuestions(imported, name).length : 0;
-        themes.appendChild(button(name ? name + '（' + count + '問）' : 'すべて', choice.theme === name ? 'on' : '', () => {
+        themes.appendChild(button(name ? name + '（' + count + '問）' : 'すべて', 'wide' + (choice.theme === name ? ' on' : ''), () => {
           if (choice.theme === name) return;
           // テーマを選んだら順番通り、外したらテーマ専用の出題順はおまかせに戻す
           if (name && !choice.theme) choice.order = 'seq';
           if (!name && ORDERS.find(o => o.id === choice.order).theme) choice.order = 'mix';
+          if (!name && choice.length === 'lap') choice.length = 'q10';
           choice.theme = name;
           draw();
         }));
@@ -1375,7 +1378,8 @@
       );
       return;
     }
-    addBatch(length.count || BATCH_SIZE);
+    if (length.id === 'lap') session.length = Object.assign({ count: sessionPool().length }, length);
+    addBatch(session.length.count || BATCH_SIZE);
     if (!session.queue.length) {
       session = null;
       render(
