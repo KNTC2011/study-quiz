@@ -807,7 +807,10 @@
 
   function showSettings() {
     const choice = currentSettings();
+    let drawn = false;
     const draw = () => {
+      // 選び直しの描き直しでは、見ていた位置を保つ（開いたときは一番上）
+      const keepY = drawn ? window.scrollY : 0;
       const lengths = el('div', 'chips');
       LENGTHS.filter(l => choice.theme || !l.theme).forEach(l => {
         lengths.appendChild(button(l.label, choice.length === l.id ? 'on' : '', () => { choice.length = l.id; draw(); }));
@@ -859,6 +862,8 @@
         }),
         button('戻る', 'wide', showHome)
       );
+      window.scrollTo(0, keepY);
+      drawn = true;
     };
     draw();
   }
